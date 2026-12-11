@@ -134,6 +134,14 @@ from .discord_client import DiscordClient, DiscordError
 
 _LOGGER = logging.getLogger(__name__)
 
+# Home Assistant's HTTP server caps request bodies at 16 MiB by default
+# (MAX_CLIENT_SIZE in components/http). Discord allows 25 MiB file
+# uploads, so the multipart views raise the per-request cap before
+# reading the form, the same way HA's own media upload view does.
+# Note the reverse proxy in front of HA has its own limit too
+# (NGINX add-on: client_max_body_size_megabytes, default 1).
+MAX_UPLOAD_BODY_BYTES = 27 * 1024 * 1024
+
 
 def _data(hass: HomeAssistant) -> dict[str, Any]:
     return hass.data.get(DOMAIN, {})
@@ -292,6 +300,14 @@ class _BaseView(HomeAssistantView):
             {"error": "channel is not in this member's allowlist"},
             status_code=403,
         )
+
+    @staticmethod
+    def _raise_upload_limit(request: web.Request) -> None:
+        """Allow a Discord-sized (25 MiB) file in this request's body."""
+        try:
+            request._client_max_size = MAX_UPLOAD_BODY_BYTES  # noqa: SLF001
+        except AttributeError:
+            pass
 
     def _bridge(self, request: web.Request) -> DiscordBridgeClient | web.Response:
         client = _data(request.app["hass"]).get("bridge_client")
@@ -810,8 +826,13 @@ class DirectSendView(_BaseView):
     ) -> web.Response:
         """Handle a multipart upload: fields channel_id, content,
         in_reply_to and one file part named ``file``."""
+        self._raise_upload_limit(request)
         try:
             form = await request.post()
+        except web.HTTPRequestEntityTooLarge:
+            return self.json(
+                {"error": "file too large (25 MiB max)"}, status_code=413
+            )
         except ValueError:
             return self.json({"error": "invalid form data"}, status_code=400)
         channel_id = form.get("channel_id")
@@ -1395,8 +1416,13 @@ class DirectForumPostsView(_BaseView):
             return client
         upload = None
         if (request.content_type or "").startswith("multipart/form-data"):
+            self._raise_upload_limit(request)
             try:
                 form = await request.post()
+            except web.HTTPRequestEntityTooLarge:
+                return self.json(
+                    {"error": "file too large (25 MiB max)"}, status_code=413
+                )
             except ValueError:
                 return self.json(
                     {"error": "invalid form data"}, status_code=400

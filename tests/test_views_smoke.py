@@ -561,6 +561,8 @@ async def test_direct_send_file_via_multipart_form():
 
         response = await DirectSendView().post(request)
         assert response.status == 200
+        # HA caps bodies at 16 MiB; the view raises it for Discord's 25 MiB.
+        assert request._client_max_size == 27 * 1024 * 1024
         payload = json.loads(response.text)
         assert payload["attachments"][0]["filename"] == "photo.jpg"
         assert server.last_upload["data"] == b"jpeg-bytes"
