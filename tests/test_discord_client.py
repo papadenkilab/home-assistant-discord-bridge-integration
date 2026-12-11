@@ -91,6 +91,10 @@ class StubDiscord:
         }
         self.next_channel_id = 600
         self.next_tag_id = 100
+        self.reactions = {}  # (message_id, emoji) -> [user, ...]
+        self.pins = []  # [{pinned_at, message}], newest pin first
+        self.search_indexing = False
+        self.last_search_query = None
         self.last_send_body = None
         self.last_forum_body = None
         self.last_forum_upload = None
@@ -103,6 +107,37 @@ class StubDiscord:
         app.router.add_get(base + "/guilds/{gid}/channels", self.channels)
         app.router.add_get(base + "/channels/{cid}/messages", self.get_messages)
         app.router.add_post(base + "/channels/{cid}/messages", self.post_message)
+        app.router.add_get(
+            base + "/guilds/{gid}/messages/search", self.search_messages
+        )
+        app.router.add_patch(
+            base + "/channels/{cid}/messages/{mid}", self.patch_message
+        )
+        app.router.add_delete(
+            base + "/channels/{cid}/messages/{mid}", self.delete_message
+        )
+        app.router.add_put(
+            base + "/channels/{cid}/messages/{mid}/reactions/{emoji}/@me",
+            self.add_reaction,
+        )
+        app.router.add_delete(
+            base + "/channels/{cid}/messages/{mid}/reactions/{emoji}/@me",
+            self.remove_reaction,
+        )
+        app.router.add_get(
+            base + "/channels/{cid}/messages/{mid}/reactions/{emoji}",
+            self.get_reactions,
+        )
+        app.router.add_get(
+            base + "/channels/{cid}/messages/pins", self.get_pins
+        )
+        app.router.add_put(
+            base + "/channels/{cid}/messages/pins/{mid}", self.pin_message
+        )
+        app.router.add_delete(
+            base + "/channels/{cid}/messages/pins/{mid}",
+            self.unpin_message,
+        )
         app.router.add_get(
             base + "/channels/{cid}/messages/{mid}", self.get_one_message
         )
@@ -378,6 +413,118 @@ class StubDiscord:
                 message["poll"]["results"]["is_finalized"] = True
                 return web.json_response(message)
         return web.json_response({"message": "Unknown Poll"}, status=404)
+
+    async def search_messages(self, request):
+        self._check(request)
+        self.last_search_query = dict(request.query)
+        if self.search_indexing:
+            return web.json_response(
+                {"code": 110000, "retry_after": 3}, status=202
+            )
+        items = self.messages
+        content = request.query.get("content")
+        if content:
+            items = [m for m in items if content in m["content"]]
+        author_id = request.query.get("author_id")
+        if author_id:
+            items = [
+                m for m in items if m["author"]["id"] == author_id
+            ]
+        channel_id = request.query.get("channel_id")
+        if channel_id:
+            items = [m for m in items if m["channel_id"] == channel_id]
+        total = len(items)
+        offset = int(request.query.get("offset", 0))
+        limit = int(request.query.get("limit", 25))
+        page = list(reversed(items))[offset:offset + limit]
+        # Discord groups each hit with context; the hit is flagged.
+        groups = [[dict(m, hit=True)] for m in page]
+        return web.json_response(
+            {"total_results": total, "messages": groups}
+        )
+
+    async def patch_message(self, request):
+        self._check(request)
+        mid = request.match_info["mid"]
+        body = await request.json()
+        for message in self.messages:
+            if message["id"] == mid:
+                message["content"] = body.get("content", "")
+                message["edited_timestamp"] = "2026-11-13T01:00:00+00:00"
+                return web.json_response(message)
+        return web.json_response({"message": "Unknown Message"}, status=404)
+
+    async def delete_message(self, request):
+        self._check(request)
+        mid = request.match_info["mid"]
+        before = len(self.messages)
+        self.messages = [m for m in self.messages if m["id"] != mid]
+        if len(self.messages) == before:
+            return web.json_response(
+                {"message": "Unknown Message"}, status=404
+            )
+        return web.Response(status=204)
+
+    async def add_reaction(self, request):
+        self._check(request)
+        key = (request.match_info["mid"], request.match_info["emoji"])
+        users = self.reactions.setdefault(key, [])
+        if not any(u["id"] == "42" for u in users):
+            users.append(
+                {"id": "42", "username": "bridge-bot", "global_name": None}
+            )
+        return web.Response(status=204)
+
+    async def remove_reaction(self, request):
+        self._check(request)
+        key = (request.match_info["mid"], request.match_info["emoji"])
+        self.reactions[key] = [
+            u for u in self.reactions.get(key, []) if u["id"] != "42"
+        ]
+        return web.Response(status=204)
+
+    async def get_reactions(self, request):
+        self._check(request)
+        key = (request.match_info["mid"], request.match_info["emoji"])
+        limit = int(request.query.get("limit", 100))
+        return web.json_response(self.reactions.get(key, [])[:limit])
+
+    async def get_pins(self, request):
+        self._check(request)
+        limit = int(request.query.get("limit", 50))
+        before = request.query.get("before")
+        items = self.pins
+        if before:
+            items = [p for p in items if p["pinned_at"] < before]
+        page = items[:limit]
+        return web.json_response(
+            {"items": page, "has_more": len(items) > limit}
+        )
+
+    async def pin_message(self, request):
+        self._check(request)
+        mid = request.match_info["mid"]
+        for message in self.messages:
+            if message["id"] == mid:
+                message["pinned"] = True
+                self.pins = [
+                    p for p in self.pins if p["message"]["id"] != mid
+                ]
+                self.pins.insert(0, {
+                    "pinned_at": "2026-11-13T02:00:00+00:00",
+                    "message": message,
+                })
+                return web.Response(status=204)
+        return web.json_response({"message": "Unknown Message"}, status=404)
+
+    async def unpin_message(self, request):
+        self._check(request)
+        mid = request.match_info["mid"]
+        self.pins = [p for p in self.pins if p["message"]["id"] != mid]
+        for message in self.messages:
+            if message["id"] == mid:
+                message["pinned"] = False
+        return web.Response(status=204)
 
     async def list_events(self, request):
         self._check(request)
@@ -719,6 +866,111 @@ async def test_poll_validation(stub):
     with pytest.raises(DiscordError) as excinfo:
         await client.poll_results(CHANNEL, "100")
     assert excinfo.value.status == 400
+
+
+@pytest.mark.asyncio
+async def test_search_messages_filters_and_total(stub):
+    server, session, base = stub
+    client = make_client(session, base)
+    result = await client.search_messages(GUILD, content="look")
+    assert result["indexing"] is False
+    assert result["total_results"] == 1
+    assert [m["id"] for m in result["messages"]] == ["102"]
+    assert server.last_search_query["content"] == "look"
+
+    result = await client.search_messages(
+        GUILD, author_id="111", channel_id=CHANNEL, limit=2
+    )
+    assert result["total_results"] == 3
+    assert [m["id"] for m in result["messages"]] == ["103", "102"]
+    result = await client.search_messages(
+        GUILD, author_id="111", limit=2, offset=2
+    )
+    assert [m["id"] for m in result["messages"]] == ["100"]
+
+
+@pytest.mark.asyncio
+async def test_search_messages_indexing_is_reported(stub):
+    server, session, base = stub
+    server.search_indexing = True
+    client = make_client(session, base)
+    result = await client.search_messages(GUILD, content="look")
+    assert result["indexing"] is True
+    assert result["retry_after"] == 3
+    assert result["messages"] == []
+
+
+@pytest.mark.asyncio
+async def test_edit_and_delete_message(stub):
+    server, session, base = stub
+    client = make_client(session, base)
+    sent = await client.send(CHANNEL, "typo")
+    edited = await client.edit_message(CHANNEL, sent["id"], "fixed")
+    assert edited["content"] == "fixed"
+    assert edited["edited_timestamp"] is not None
+    with pytest.raises(DiscordError):
+        await client.edit_message(CHANNEL, sent["id"], "")
+    with pytest.raises(DiscordError):
+        await client.edit_message(CHANNEL, sent["id"], "x" * 2001)
+
+    deleted = await client.delete_message(CHANNEL, sent["id"])
+    assert deleted == {
+        "channel_id": CHANNEL,
+        "message_id": sent["id"],
+        "deleted": True,
+    }
+    assert all(m["id"] != sent["id"] for m in server.messages)
+    with pytest.raises(DiscordError) as excinfo:
+        await client.delete_message(CHANNEL, sent["id"])
+    assert excinfo.value.status == 404
+
+
+@pytest.mark.asyncio
+async def test_reactions_unicode_and_custom(stub):
+    server, session, base = stub
+    client = make_client(session, base)
+    added = await client.add_reaction(CHANNEL, "102", "👀")
+    assert added["added"] is True
+    assert ("102", "👀") in server.reactions
+
+    users = await client.reactions(CHANNEL, "102", "👀")
+    assert [u["username"] for u in users] == ["bridge-bot"]
+
+    await client.add_reaction(CHANNEL, "102", "party:123456")
+    assert ("102", "party:123456") in server.reactions
+
+    removed = await client.remove_reaction(CHANNEL, "102", "👀")
+    assert removed["removed"] is True
+    assert await client.reactions(CHANNEL, "102", "👀") == []
+    with pytest.raises(DiscordError):
+        await client.add_reaction(CHANNEL, "102", "")
+
+
+@pytest.mark.asyncio
+async def test_pins_lifecycle(stub):
+    server, session, base = stub
+    client = make_client(session, base)
+    assert (await client.pins(CHANNEL))["pins"] == []
+
+    pinned = await client.pin_message(CHANNEL, "102")
+    assert pinned["pinned"] is True
+    await client.pin_message(CHANNEL, "100")
+
+    result = await client.pins(CHANNEL)
+    assert result["count"] == 2
+    assert result["has_more"] is False
+    assert result["pins"][0]["message"]["id"] == "100"
+    assert result["pins"][0]["pinned_at"] == "2026-11-13T02:00:00+00:00"
+    assert result["pins"][1]["message"]["pinned"] is True
+
+    page = await client.pins(CHANNEL, limit=1)
+    assert page["count"] == 1
+    assert page["has_more"] is True
+
+    unpinned = await client.unpin_message(CHANNEL, "100")
+    assert unpinned["pinned"] is False
+    result = await client.pins(CHANNEL)
+    assert [p["message"]["id"] for p in result["pins"]] == ["102"]
 
 
 @pytest.mark.asyncio

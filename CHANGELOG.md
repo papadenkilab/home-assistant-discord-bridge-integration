@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.0 - 2026-12-11
+
+直接モードにメッセージまわりの操作を追加。
+
+- メッセージ検索 `GET /api/discord_bridge/direct/search`（内容・チャンネル・投稿者で絞り込み。Discord がインデックス中の間は 202＋`indexing`/`retry_after` で返し、「該当なし」と区別できる）
+- メッセージ編集 `POST .../direct/message/edit`、削除 `POST .../direct/message/delete`
+- リアクション追加・削除・一覧 `POST .../direct/reaction/add`・`remove`、`GET .../direct/reactions`（Unicode／カスタム絵文字 `name:id` 両対応）
+- ピン留め一覧・追加・解除 `GET .../direct/pins`、`POST .../direct/pin/add`・`remove`
+- テスト 43 件（スタブ相手）
+
 ## 1.1.0 - 2026-11-13
 
 既存のフォーラム投稿（スレッド）へのタグ付け替えに対応。

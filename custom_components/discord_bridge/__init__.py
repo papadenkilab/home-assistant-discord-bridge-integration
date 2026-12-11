@@ -21,6 +21,24 @@ with the add-on's queue or another assistant:
         messages since the stored cursor; does not advance the cursor)
   POST /api/discord_bridge/direct/mark_read {channel_id, message_id}
   POST /api/discord_bridge/direct/send {channel_id, content, in_reply_to?}
+  GET  /api/discord_bridge/direct/search
+       ?guild_id=&content=&channel_id=&author_id=&limit=&offset=
+       (guild-wide message search; while Discord is still indexing
+        this answers 202 with {"indexing": true, "retry_after": ...})
+  POST /api/discord_bridge/direct/message/edit
+       {channel_id, message_id, content}  (the bot's own messages)
+  POST /api/discord_bridge/direct/message/delete {channel_id, message_id}
+  POST /api/discord_bridge/direct/reaction/add
+       {channel_id, message_id, emoji}  (emoji: 👀 or custom name:id)
+  POST /api/discord_bridge/direct/reaction/remove
+       {channel_id, message_id, emoji}  (the bot's own reaction)
+  GET  /api/discord_bridge/direct/reactions
+       ?channel_id=&message_id=&emoji=&limit=
+       (users who reacted with that emoji)
+  GET  /api/discord_bridge/direct/pins?channel_id=&limit=&before=
+       ({pins: [{pinned_at, message}], has_more}, newest pin first)
+  POST /api/discord_bridge/direct/pin/add {channel_id, message_id}
+  POST /api/discord_bridge/direct/pin/remove {channel_id, message_id}
   GET  /api/discord_bridge/direct/events?guild_id=
   POST /api/discord_bridge/direct/events
        {name, scheduled_start_time, scheduled_end_time?,
@@ -136,6 +154,30 @@ class _BaseView(HomeAssistantView):
                 {"error": "direct mode is not configured"}, status_code=503
             )
         return client
+
+    async def _json_body(
+        self, request: web.Request
+    ) -> dict[str, Any] | web.Response:
+        try:
+            body = await request.json()
+        except ValueError:
+            return self.json({"error": "invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return self.json({"error": "invalid JSON body"}, status_code=400)
+        return body
+
+    def _require(
+        self, body: dict[str, Any], *fields: str
+    ) -> web.Response | None:
+        missing = [f for f in fields if not body.get(f)]
+        if missing:
+            return self.json(
+                {"error": f"{' and '.join(missing)} are required"}
+                if len(missing) > 1
+                else {"error": f"{missing[0]} is required"},
+                status_code=400,
+            )
+        return None
 
     @staticmethod
     def _error_response(err: BridgeError | DiscordError) -> web.Response:
@@ -581,6 +623,249 @@ class DirectSendView(_BaseView):
         return self.json(result)
 
 
+class DirectSearchView(_BaseView):
+    url = "/api/discord_bridge/direct/search"
+    name = "api:discord_bridge:direct:search"
+
+    async def get(self, request: web.Request) -> web.Response:
+        if (error := self._authorize(request)) is not None:
+            return error
+        client = self._discord(request)
+        if isinstance(client, web.Response):
+            return client
+        guild_id = request.query.get("guild_id") or _data(
+            request.app["hass"]
+        ).get("guild_id")
+        if not guild_id:
+            return self.json(
+                {"error": "guild_id is required"}, status_code=400
+            )
+        try:
+            limit = int(request.query.get("limit", 25))
+            offset = int(request.query.get("offset", 0))
+        except ValueError:
+            return self.json(
+                {"error": "limit and offset must be numbers"},
+                status_code=400,
+            )
+        try:
+            result = await client.search_messages(
+                str(guild_id),
+                content=request.query.get("content"),
+                channel_id=request.query.get("channel_id"),
+                author_id=request.query.get("author_id"),
+                limit=limit,
+                offset=offset,
+            )
+        except DiscordError as err:
+            return self._error_response(err)
+        # Still indexing is not an error and not "no matches": pass
+        # Discord's 202 through so the caller waits and retries.
+        return self.json(result, status_code=202 if result["indexing"] else 200)
+
+
+class DirectMessageEditView(_BaseView):
+    url = "/api/discord_bridge/direct/message/edit"
+    name = "api:discord_bridge:direct:message:edit"
+
+    async def post(self, request: web.Request) -> web.Response:
+        if (error := self._authorize(request)) is not None:
+            return error
+        client = self._discord(request)
+        if isinstance(client, web.Response):
+            return client
+        body = await self._json_body(request)
+        if isinstance(body, web.Response):
+            return body
+        if (error := self._require(
+            body, "channel_id", "message_id", "content"
+        )) is not None:
+            return error
+        try:
+            result = await client.edit_message(
+                str(body["channel_id"]),
+                str(body["message_id"]),
+                str(body["content"]),
+            )
+        except DiscordError as err:
+            return self._error_response(err)
+        return self.json(result)
+
+
+class DirectMessageDeleteView(_BaseView):
+    url = "/api/discord_bridge/direct/message/delete"
+    name = "api:discord_bridge:direct:message:delete"
+
+    async def post(self, request: web.Request) -> web.Response:
+        if (error := self._authorize(request)) is not None:
+            return error
+        client = self._discord(request)
+        if isinstance(client, web.Response):
+            return client
+        body = await self._json_body(request)
+        if isinstance(body, web.Response):
+            return body
+        if (error := self._require(
+            body, "channel_id", "message_id"
+        )) is not None:
+            return error
+        try:
+            result = await client.delete_message(
+                str(body["channel_id"]), str(body["message_id"])
+            )
+        except DiscordError as err:
+            return self._error_response(err)
+        return self.json(result)
+
+
+class _DirectReactionView(_BaseView):
+    """Shared body handling for reaction add/remove."""
+
+    _action = "add_reaction"
+
+    async def post(self, request: web.Request) -> web.Response:
+        if (error := self._authorize(request)) is not None:
+            return error
+        client = self._discord(request)
+        if isinstance(client, web.Response):
+            return client
+        body = await self._json_body(request)
+        if isinstance(body, web.Response):
+            return body
+        if (error := self._require(
+            body, "channel_id", "message_id", "emoji"
+        )) is not None:
+            return error
+        try:
+            result = await getattr(client, self._action)(
+                str(body["channel_id"]),
+                str(body["message_id"]),
+                str(body["emoji"]),
+            )
+        except DiscordError as err:
+            return self._error_response(err)
+        return self.json(result)
+
+
+class DirectReactionAddView(_DirectReactionView):
+    url = "/api/discord_bridge/direct/reaction/add"
+    name = "api:discord_bridge:direct:reaction:add"
+    _action = "add_reaction"
+
+
+class DirectReactionRemoveView(_DirectReactionView):
+    url = "/api/discord_bridge/direct/reaction/remove"
+    name = "api:discord_bridge:direct:reaction:remove"
+    _action = "remove_reaction"
+
+
+class DirectReactionsView(_BaseView):
+    url = "/api/discord_bridge/direct/reactions"
+    name = "api:discord_bridge:direct:reactions"
+
+    async def get(self, request: web.Request) -> web.Response:
+        if (error := self._authorize(request)) is not None:
+            return error
+        client = self._discord(request)
+        if isinstance(client, web.Response):
+            return client
+        channel_id = request.query.get("channel_id")
+        message_id = request.query.get("message_id")
+        emoji = request.query.get("emoji")
+        if not channel_id or not message_id or not emoji:
+            return self.json(
+                {
+                    "error": "channel_id, message_id and emoji "
+                    "are required"
+                },
+                status_code=400,
+            )
+        try:
+            limit = int(request.query.get("limit", 100))
+        except ValueError:
+            return self.json(
+                {"error": "limit must be a number"}, status_code=400
+            )
+        try:
+            users = await client.reactions(
+                str(channel_id), str(message_id), str(emoji), limit=limit
+            )
+        except DiscordError as err:
+            return self._error_response(err)
+        return self.json({"users": users, "count": len(users)})
+
+
+class DirectPinsView(_BaseView):
+    url = "/api/discord_bridge/direct/pins"
+    name = "api:discord_bridge:direct:pins"
+
+    async def get(self, request: web.Request) -> web.Response:
+        if (error := self._authorize(request)) is not None:
+            return error
+        client = self._discord(request)
+        if isinstance(client, web.Response):
+            return client
+        channel_id = request.query.get("channel_id")
+        if not channel_id:
+            return self.json(
+                {"error": "channel_id is required"}, status_code=400
+            )
+        try:
+            limit = int(request.query.get("limit", 50))
+        except ValueError:
+            return self.json(
+                {"error": "limit must be a number"}, status_code=400
+            )
+        try:
+            result = await client.pins(
+                str(channel_id),
+                limit=limit,
+                before=request.query.get("before"),
+            )
+        except DiscordError as err:
+            return self._error_response(err)
+        return self.json(result)
+
+
+class _DirectPinView(_BaseView):
+    """Shared body handling for pin add/remove."""
+
+    _action = "pin_message"
+
+    async def post(self, request: web.Request) -> web.Response:
+        if (error := self._authorize(request)) is not None:
+            return error
+        client = self._discord(request)
+        if isinstance(client, web.Response):
+            return client
+        body = await self._json_body(request)
+        if isinstance(body, web.Response):
+            return body
+        if (error := self._require(
+            body, "channel_id", "message_id"
+        )) is not None:
+            return error
+        try:
+            result = await getattr(client, self._action)(
+                str(body["channel_id"]), str(body["message_id"])
+            )
+        except DiscordError as err:
+            return self._error_response(err)
+        return self.json(result)
+
+
+class DirectPinAddView(_DirectPinView):
+    url = "/api/discord_bridge/direct/pin/add"
+    name = "api:discord_bridge:direct:pin:add"
+    _action = "pin_message"
+
+
+class DirectPinRemoveView(_DirectPinView):
+    url = "/api/discord_bridge/direct/pin/remove"
+    name = "api:discord_bridge:direct:pin:remove"
+    _action = "unpin_message"
+
+
 class DirectEventsView(_BaseView):
     url = "/api/discord_bridge/direct/events"
     name = "api:discord_bridge:direct:events"
@@ -906,6 +1191,15 @@ _VIEWS = (
     DirectNewView,
     DirectMarkReadView,
     DirectSendView,
+    DirectSearchView,
+    DirectMessageEditView,
+    DirectMessageDeleteView,
+    DirectReactionAddView,
+    DirectReactionRemoveView,
+    DirectReactionsView,
+    DirectPinsView,
+    DirectPinAddView,
+    DirectPinRemoveView,
     DirectEventsView,
     DirectPollView,
     DirectPollVotersView,

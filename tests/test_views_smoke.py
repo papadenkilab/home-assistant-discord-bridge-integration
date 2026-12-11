@@ -541,3 +541,126 @@ async def test_direct_send_file_via_multipart_form():
         payload = json.loads(response.text)
         assert payload["attachments"][0]["filename"] == "photo.jpg"
         assert server.last_upload["data"] == b"jpeg-bytes"
+
+
+@pytest.mark.asyncio
+async def test_direct_search_edit_delete_views():
+    from custom_components.discord_bridge import (
+        DirectMessageDeleteView,
+        DirectMessageEditView,
+        DirectSearchView,
+    )
+
+    server = StubDiscord()
+    async with TestClient(TestServer(server.app)) as http_client:
+        base = str(http_client.make_url("/api/v10"))
+        client = DiscordClient(
+            http_client.session, "good-token", author_id="111", api_base=base
+        )
+        hass = FakeDirectHass(client)
+        admin = FakeUser(is_admin=True)
+
+        # guild_id omitted: falls back to the configured guild
+        response = await DirectSearchView().get(
+            FakeRequest(hass, admin, query={"content": "look"})
+        )
+        assert response.status == 200
+        payload = json.loads(response.text)
+        assert payload["total_results"] == 1
+        assert [m["id"] for m in payload["messages"]] == ["102"]
+
+        server.search_indexing = True
+        response = await DirectSearchView().get(
+            FakeRequest(hass, admin, query={"content": "look"})
+        )
+        assert response.status == 202
+        payload = json.loads(response.text)
+        assert payload["indexing"] is True
+        assert payload["retry_after"] == 3
+        server.search_indexing = False
+
+        body = {"channel_id": CHANNEL, "message_id": "100",
+                "content": "edited"}
+        response = await DirectMessageEditView().post(
+            FakeRequest(hass, admin, body=body)
+        )
+        assert response.status == 200
+        assert json.loads(response.text)["content"] == "edited"
+
+        response = await DirectMessageEditView().post(
+            FakeRequest(hass, admin, body={"channel_id": CHANNEL})
+        )
+        assert response.status == 400
+
+        body = {"channel_id": CHANNEL, "message_id": "100"}
+        response = await DirectMessageDeleteView().post(
+            FakeRequest(hass, admin, body=body)
+        )
+        assert response.status == 200
+        assert json.loads(response.text)["deleted"] is True
+        assert all(m["id"] != "100" for m in server.messages)
+
+
+@pytest.mark.asyncio
+async def test_direct_reaction_and_pin_views():
+    from custom_components.discord_bridge import (
+        DirectPinAddView,
+        DirectPinRemoveView,
+        DirectPinsView,
+        DirectReactionAddView,
+        DirectReactionRemoveView,
+        DirectReactionsView,
+    )
+
+    server = StubDiscord()
+    async with TestClient(TestServer(server.app)) as http_client:
+        base = str(http_client.make_url("/api/v10"))
+        client = DiscordClient(
+            http_client.session, "good-token", author_id="111", api_base=base
+        )
+        hass = FakeDirectHass(client)
+        admin = FakeUser(is_admin=True)
+
+        body = {"channel_id": CHANNEL, "message_id": "102", "emoji": "👀"}
+        response = await DirectReactionAddView().post(
+            FakeRequest(hass, admin, body=body)
+        )
+        assert response.status == 200
+        assert json.loads(response.text)["added"] is True
+
+        query = {"channel_id": CHANNEL, "message_id": "102", "emoji": "👀"}
+        response = await DirectReactionsView().get(
+            FakeRequest(hass, admin, query=query)
+        )
+        payload = json.loads(response.text)
+        assert payload["count"] == 1
+        assert payload["users"][0]["username"] == "bridge-bot"
+
+        response = await DirectReactionRemoveView().post(
+            FakeRequest(hass, admin, body=body)
+        )
+        assert json.loads(response.text)["removed"] is True
+
+        response = await DirectReactionsView().get(
+            FakeRequest(hass, admin, query={"channel_id": CHANNEL})
+        )
+        assert response.status == 400
+
+        body = {"channel_id": CHANNEL, "message_id": "102"}
+        response = await DirectPinAddView().post(
+            FakeRequest(hass, admin, body=body)
+        )
+        assert json.loads(response.text)["pinned"] is True
+
+        response = await DirectPinsView().get(
+            FakeRequest(hass, admin, query={"channel_id": CHANNEL})
+        )
+        payload = json.loads(response.text)
+        assert payload["count"] == 1
+        assert payload["pins"][0]["message"]["id"] == "102"
+        assert payload["has_more"] is False
+
+        response = await DirectPinRemoveView().post(
+            FakeRequest(hass, admin, body=body)
+        )
+        assert json.loads(response.text)["pinned"] is False

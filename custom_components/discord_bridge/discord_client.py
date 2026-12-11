@@ -57,6 +57,31 @@ Discord REST recap (API v10):
        -> {users: [...]} who voted for that answer.
   POST /channels/{channel_id}/polls/{message_id}/expire
        Ends the bot's own poll early and returns the message.
+  GET  /guilds/{guild_id}/messages/search
+       ?content=&channel_id=&author_id=&limit=(1-25)&offset=
+       -> {total_results, messages: [[message, ...], ...]}; each inner
+          array is one hit (flagged "hit": true) plus context. While
+          Discord is still indexing it answers 202 with
+          {code: 110000, retry_after} instead. Needs the Message
+          Content intent to search by content.
+  PATCH  /channels/{channel_id}/messages/{message_id} {content}
+       Edits the bot's own message (others' messages cannot be edited).
+  DELETE /channels/{channel_id}/messages/{message_id}
+       Deletes a message; deleting someone else's needs the Manage
+       Messages permission. Answers 204 with no body.
+  PUT    /channels/{channel_id}/messages/{message_id}
+         /reactions/{emoji}/@me     (add the bot's reaction)
+  DELETE .../reactions/{emoji}/@me  (remove the bot's reaction)
+  GET    .../reactions/{emoji}?limit=(1-100)
+       -> [user, ...] who reacted with that emoji. {emoji} is a
+          Unicode emoji (e.g. 👀) or "name:id" for a custom emoji,
+          URL-encoded either way.
+  GET    /channels/{channel_id}/messages/pins?limit=(1-50)&before=
+       -> {items: [{pinned_at, message}], has_more}, newest pin
+          first; page with before=<last pinned_at>.
+  PUT    /channels/{channel_id}/messages/pins/{message_id}   (pin)
+  DELETE /channels/{channel_id}/messages/pins/{message_id}   (unpin)
+       Pinning needs the Pin Messages permission.
 """
 
 from __future__ import annotations
@@ -64,6 +89,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 
@@ -654,6 +680,217 @@ class DiscordClient:
             "POST", f"/channels/{channel_id}/messages", data=form
         )
         return normalize_message(result)
+
+    async def search_messages(
+        self,
+        guild_id: str,
+        content: str | None = None,
+        channel_id: str | None = None,
+        author_id: str | None = None,
+        limit: int = 25,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Search a guild's messages (newest first).
+
+        Returns {"messages", "count", "total_results"}. Discord groups
+        each hit with surrounding context messages; only the hits
+        themselves are returned. While Discord is still building the
+        search index it answers 202 instead of results; that comes
+        back as {"indexing": True, "retry_after": seconds, ...} with
+        no messages, so callers can wait and ask again rather than
+        mistaking it for "no matches".
+        """
+        params: dict[str, Any] = {
+            "limit": max(1, min(int(limit), 25)),
+            "offset": max(0, min(int(offset), 9975)),
+        }
+        if content:
+            params["content"] = content
+        if channel_id:
+            params["channel_id"] = str(channel_id)
+        if author_id:
+            params["author_id"] = str(author_id)
+        payload = await self._request(
+            "GET", f"/guilds/{guild_id}/messages/search", params=params
+        )
+        payload = payload or {}
+        if payload.get("code") == 110000 or "total_results" not in payload:
+            return {
+                "messages": [],
+                "count": 0,
+                "total_results": 0,
+                "indexing": True,
+                "retry_after": payload.get("retry_after"),
+            }
+        hits: list[dict[str, Any]] = []
+        for group in payload.get("messages") or []:
+            if not isinstance(group, list):
+                group = [group]
+            flagged = [m for m in group if m.get("hit")]
+            hits.extend(normalize_message(m) for m in flagged or group)
+        return {
+            "messages": hits,
+            "count": len(hits),
+            "total_results": payload.get("total_results", len(hits)),
+            "indexing": False,
+        }
+
+    async def edit_message(
+        self, channel_id: str, message_id: str, content: str
+    ) -> dict[str, Any]:
+        """Edit the bot's own message (Discord forbids editing others')."""
+        if not content:
+            raise DiscordError("content is required", status=400)
+        if len(content) > 2000:
+            raise DiscordError(
+                "content exceeds the Discord limit of 2000 characters",
+                status=400,
+            )
+        payload = await self._request(
+            "PATCH",
+            f"/channels/{channel_id}/messages/{message_id}",
+            json={"content": content},
+        )
+        return normalize_message(payload or {})
+
+    async def delete_message(
+        self, channel_id: str, message_id: str
+    ) -> dict[str, Any]:
+        """Delete a message. Someone else's needs Manage Messages."""
+        await self._request(
+            "DELETE", f"/channels/{channel_id}/messages/{message_id}"
+        )
+        return {
+            "channel_id": str(channel_id),
+            "message_id": str(message_id),
+            "deleted": True,
+        }
+
+    # -- reactions ----------------------------------------------------------
+
+    @staticmethod
+    def _emoji_path(emoji: str) -> str:
+        """URL-encode an emoji for a reaction path.
+
+        Accepts a Unicode emoji (👀) or a custom emoji as "name:id";
+        both are percent-encoded whole, which Discord accepts.
+        """
+        if not emoji:
+            raise DiscordError("emoji is required", status=400)
+        return quote(str(emoji), safe="")
+
+    async def add_reaction(
+        self, channel_id: str, message_id: str, emoji: str
+    ) -> dict[str, Any]:
+        await self._request(
+            "PUT",
+            f"/channels/{channel_id}/messages/{message_id}"
+            f"/reactions/{self._emoji_path(emoji)}/@me",
+        )
+        return {
+            "channel_id": str(channel_id),
+            "message_id": str(message_id),
+            "emoji": str(emoji),
+            "added": True,
+        }
+
+    async def remove_reaction(
+        self, channel_id: str, message_id: str, emoji: str
+    ) -> dict[str, Any]:
+        """Remove the bot's own reaction (not other users')."""
+        await self._request(
+            "DELETE",
+            f"/channels/{channel_id}/messages/{message_id}"
+            f"/reactions/{self._emoji_path(emoji)}/@me",
+        )
+        return {
+            "channel_id": str(channel_id),
+            "message_id": str(message_id),
+            "emoji": str(emoji),
+            "removed": True,
+        }
+
+    async def reactions(
+        self,
+        channel_id: str,
+        message_id: str,
+        emoji: str,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Users who reacted to a message with one emoji."""
+        params = {"limit": max(1, min(int(limit), 100))}
+        payload = await self._request(
+            "GET",
+            f"/channels/{channel_id}/messages/{message_id}"
+            f"/reactions/{self._emoji_path(emoji)}",
+            params=params,
+        )
+        return [
+            {
+                "id": u.get("id"),
+                "username": u.get("username"),
+                "global_name": u.get("global_name"),
+            }
+            for u in payload or []
+        ]
+
+    # -- pins ---------------------------------------------------------------
+
+    async def pins(
+        self,
+        channel_id: str,
+        limit: int = 50,
+        before: str | None = None,
+    ) -> dict[str, Any]:
+        """Pinned messages of a channel, newest pin first.
+
+        Discord answers {items: [{pinned_at, message}], has_more};
+        pass before=<last pinned_at> for the next page.
+        """
+        params: dict[str, Any] = {"limit": max(1, min(int(limit), 50))}
+        if before:
+            params["before"] = before
+        payload = await self._request(
+            "GET", f"/channels/{channel_id}/messages/pins", params=params
+        )
+        payload = payload or {}
+        items = [
+            {
+                "pinned_at": item.get("pinned_at"),
+                "message": normalize_message(item.get("message") or {}),
+            }
+            for item in payload.get("items") or []
+        ]
+        return {
+            "pins": items,
+            "count": len(items),
+            "has_more": bool(payload.get("has_more")),
+        }
+
+    async def pin_message(
+        self, channel_id: str, message_id: str
+    ) -> dict[str, Any]:
+        """Pin a message (needs the Pin Messages permission)."""
+        await self._request(
+            "PUT", f"/channels/{channel_id}/messages/pins/{message_id}"
+        )
+        return {
+            "channel_id": str(channel_id),
+            "message_id": str(message_id),
+            "pinned": True,
+        }
+
+    async def unpin_message(
+        self, channel_id: str, message_id: str
+    ) -> dict[str, Any]:
+        await self._request(
+            "DELETE", f"/channels/{channel_id}/messages/pins/{message_id}"
+        )
+        return {
+            "channel_id": str(channel_id),
+            "message_id": str(message_id),
+            "pinned": False,
+        }
 
     # -- forum posts --------------------------------------------------------
 
