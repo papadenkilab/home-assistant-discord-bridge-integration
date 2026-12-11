@@ -1,1 +1,86 @@
-{"config":{"abort":{"single_instance_allowed":"Discord Bridge は既に設定されています。この統合は Home Assistant 1つにつき1設定までです。"},"error":{"cannot_connect":"そのアドレスでは Discord Bridge アドオンに届きませんでした。Home Assistant 自身から届くアドレスか、アドオンが起動しているかを確認してください。","cannot_connect_discord":"Discord API に届かず、Bot トークンを確認できませんでした。","invalid_auth":"キュートークンが Discord Bridge アドオンに拒否されました。","invalid_auth_discord":"Discord の Bot トークンが拒否されました。","no_mode":"キュートークン（ブリッジモード）か Discord の Bot トークン（直接モード）の少なくとも一方を入力してください。","unknown":"予期しないエラーです。Home Assistant のログを確認してください。"},"step":{"user":{"data":{"author_id":"対象の Discord ユーザーID（author フィルタ、推奨）","bridge_url":"Home Assistant から届く Bridge のアドレス（ブリッジモード）","channel_ids":"直接モード：監視するチャンネルID（カンマ区切り）","discord_bot_token":"Discord の Bot トークン（直接モード。アドオンが使っているのと同じもの）","guild_id":"直接モード：Discord サーバー（ギルド）の ID","queue_token":"キュートークン（ブリッジモード。アドオンの queue_token）","require_admin":"API の利用に Home Assistant の管理者ユーザーを必須にする"},"description":"ブリッジモードはこのホストの Discord Bridge アドオン経由、直接モードは Bot トークンで Discord API と直接通信します。どちらか一方、または両方を使えます。トークンはこの Home Assistant の外に出ません。","title":"Discord Bridge"}}}}
+{
+  "config": {
+    "abort": {
+      "single_instance_allowed": "Discord Bridge は既に設定されています。この統合は Home Assistant 1つにつき1設定までです。"
+    },
+    "error": {
+      "cannot_connect": "そのアドレスでは Discord Bridge アドオンに届きませんでした。Home Assistant 自身から届くアドレスか、アドオンが起動しているかを確認してください。",
+      "cannot_connect_discord": "Discord API に届かず、Bot トークンを確認できませんでした。",
+      "invalid_auth": "キュートークンが Discord Bridge アドオンに拒否されました。",
+      "invalid_auth_discord": "Discord の Bot トークンが拒否されました。",
+      "no_mode": "キュートークン（ブリッジモード）か Discord の Bot トークン（直接モード）の少なくとも一方を入力してください。",
+      "unknown": "予期しないエラーです。Home Assistant のログを確認してください。"
+    },
+    "step": {
+      "user": {
+        "data": {
+          "author_id": "対象の Discord ユーザーID（author フィルタ、推奨）",
+          "bridge_url": "Home Assistant から届く Bridge のアドレス（ブリッジモード）",
+          "channel_ids": "直接モード：監視するチャンネルID（カンマ区切り）",
+          "discord_bot_token": "Discord の Bot トークン（直接モード。アドオンが使っているのと同じもの）",
+          "guild_id": "直接モード：Discord サーバー（ギルド）の ID",
+          "queue_token": "キュートークン（ブリッジモード。アドオンの queue_token）",
+          "require_admin": "API の利用に Home Assistant の管理者ユーザーを必須にする"
+        },
+        "description": "ブリッジモードはこのホストの Discord Bridge アドオン経由、直接モードは Bot トークンで Discord API と直接通信します。どちらか一方、または両方を使えます。トークンはこの Home Assistant の外に出ません。",
+        "title": "Discord Bridge"
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "メンバー",
+        "description": "専用トークンでこの統合を使える家族メンバーを管理します。",
+        "menu_options": {
+          "add_member": "メンバーを追加",
+          "list_members": "メンバー一覧",
+          "remove_member": "メンバーを削除",
+          "reissue_token": "メンバートークンを再発行"
+        }
+      },
+      "add_member": {
+        "title": "メンバーを追加",
+        "description": "メンバー専用トークンを発行します（次の画面で1回だけ表示）。チャンネル欄が空なら制限なしです。",
+        "data": {
+          "name": "メンバー名（署名とログに使われます）",
+          "discord_author_id": "メンバーの Discord ユーザーID（受信は本人の発言のみ）",
+          "role": "ロール：poster は投稿可、reader は閲覧のみ",
+          "watch_channel_ids": "受信の監視チャンネルID（カンマ区切り、空なら全体設定）",
+          "post_channel_ids": "投稿を許可するチャンネル／フォーラムID（カンマ区切り、空なら制限なし）",
+          "signature": "投稿末尾に署名を付ける"
+        }
+      },
+      "show_token": {
+        "title": "メンバートークン",
+        "description": "{name} のトークン:\n\n{token}\n\n今コピーしてください。表示はこの1回だけで、保存されるのはハッシュのみです。この画面を送信するとメンバーが保存されます。途中でやめるとトークンは無効になります。"
+      },
+      "list_members": {
+        "title": "メンバー一覧",
+        "description": "{members}"
+      },
+      "remove_member": {
+        "title": "メンバーを削除",
+        "description": "そのメンバーのトークンはすぐに使えなくなります。",
+        "data": {
+          "name": "削除するメンバー"
+        }
+      },
+      "reissue_token": {
+        "title": "メンバートークンを再発行",
+        "description": "新しいトークンを保存すると、古いトークンは使えなくなります。",
+        "data": {
+          "name": "メンバー"
+        }
+      }
+    },
+    "error": {
+      "invalid_name": "名前を入力してください（\"owner\" は予約済みです）。",
+      "duplicate_name": "同じ名前のメンバーが既にいます。",
+      "required": "必須項目です。"
+    },
+    "abort": {
+      "no_members": "メンバーはまだ設定されていません。"
+    }
+  }
+}

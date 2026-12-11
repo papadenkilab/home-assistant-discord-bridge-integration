@@ -80,13 +80,23 @@ with the add-on's queue or another assistant:
        fields channel_id, title, content (optional), tags
        (comma-separated names) and one file part named ``file``.
 
-All views require Home Assistant authentication. By default they also
-require an admin user (require_admin option).
+Authentication: the owner uses Home Assistant authentication (by
+default an admin user is required, see the require_admin option).
+Family members instead present an integration-issued token in the
+X-Discord-Bridge-Token header; each member has a role (poster/reader),
+optional channel allowlists, and receives only their own messages.
+With no members configured the behaviour is exactly the legacy one.
+
+NOTE: the views set requires_auth=False and authenticate manually, on
+the assumption that a request which passed Home Assistant
+authentication still carries ``hass_user``. That assumption has not yet
+been verified on a real Home Assistant instance.
 """
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 from aiohttp import web
@@ -104,12 +114,21 @@ from .const import (
     CONF_CHANNEL_IDS,
     CONF_DISCORD_TOKEN,
     CONF_GUILD_ID,
+    CONF_MEMBERS,
     CONF_QUEUE_TOKEN,
     CONF_REQUIRE_ADMIN,
     DEFAULT_REQUIRE_ADMIN,
     DOMAIN,
+    MEMBER_TOKEN_HEADER,
     STORAGE_KEY,
     STORAGE_VERSION,
+)
+from .members import (
+    OWNER_KEY,
+    apply_signature,
+    find_member_by_token,
+    migrate_cursors,
+    normalize_members,
 )
 from .discord_client import DiscordClient, DiscordError
 
@@ -120,24 +139,159 @@ def _data(hass: HomeAssistant) -> dict[str, Any]:
     return hass.data.get(DOMAIN, {})
 
 
+@dataclass
+class Principal:
+    """Who is calling: the owner, or one configured member."""
+
+    name: str  # "owner" for the owner, else the member name
+    role: str  # "owner" | "poster" | "reader"
+    author_id: str | None  # Discord user id whose messages they receive
+    member: dict[str, Any] | None = None
+
+    @property
+    def is_owner(self) -> bool:
+        return self.member is None
+
+    @property
+    def key(self) -> str:
+        """Cursor/storage key for this principal."""
+        return OWNER_KEY if self.is_owner else self.name
+
+
+# Permission levels, weakest first. "read" also covers receiving one's
+# own messages (pending/new/ack/mark_read); "post" adds creating
+# content; "owner" is everything else (edit/delete/channel admin/...).
+_PERMISSION_ROLES = {
+    "read": ("owner", "poster", "reader"),
+    "post": ("owner", "poster"),
+    "owner": ("owner",),
+}
+
+
 class _BaseView(HomeAssistantView):
-    """Base view: HA-authenticated, optionally admin-only."""
+    """Base view: owner via HA auth, members via their own token.
 
-    requires_auth = True
+    requires_auth is False so member requests (which carry no HA
+    credentials, only X-Discord-Bridge-Token) reach the view at all;
+    authentication is then done manually in _authorize. This relies on
+    Home Assistant still populating ``hass_user`` for requests that did
+    pass HA authentication -- not yet verified on a real instance.
+    """
 
-    def _authorize(self, request: web.Request) -> web.Response | None:
+    requires_auth = False
+
+    def _authorize(
+        self, request: web.Request, permission: str = "read"
+    ) -> tuple[Principal | None, web.Response | None]:
         data = _data(request.app["hass"])
         if not data.get("bridge_client") and not data.get("discord_client"):
-            return self.json(
+            return None, self.json(
                 {"error": "discord_bridge is not configured"}, status_code=503
             )
-        if data.get("require_admin", DEFAULT_REQUIRE_ADMIN):
-            user = request.get("hass_user")
-            if user is None or not user.is_admin:
+        principal = self._authenticate(request, data)
+        if isinstance(principal, web.Response):
+            return None, principal
+        if principal.role not in _PERMISSION_ROLES[permission]:
+            return None, self.json(
+                {"error": f"{permission} permission required"},
+                status_code=403,
+            )
+        return principal, None
+
+    def _authenticate(
+        self, request: web.Request, data: dict[str, Any]
+    ) -> Principal | web.Response:
+        headers = getattr(request, "headers", None) or {}
+        token = headers.get(MEMBER_TOKEN_HEADER)
+        if token:
+            # A presented member token must match; never fall through
+            # to owner auth on a bad token.
+            member = find_member_by_token(data.get("members") or [], token)
+            if member is None:
                 return self.json(
-                    {"error": "admin user required"}, status_code=403
+                    {"error": "invalid member token"}, status_code=401
                 )
-        return None
+            return Principal(
+                name=member["name"],
+                role=member["role"],
+                author_id=member["discord_author_id"],
+                member=member,
+            )
+        user = request.get("hass_user")
+        if user is None:
+            return self.json(
+                {"error": "authentication required"}, status_code=401
+            )
+        if data.get("require_admin", DEFAULT_REQUIRE_ADMIN) and not getattr(
+            user, "is_admin", False
+        ):
+            return self.json(
+                {"error": "admin user required"}, status_code=403
+            )
+        return Principal(
+            name=OWNER_KEY,
+            role="owner",
+            author_id=data.get("author_id"),
+        )
+
+    @staticmethod
+    def _audit(
+        principal: Principal, action: str, target: Any = None
+    ) -> None:
+        _LOGGER.info(
+            "discord_bridge write: actor=%s action=%s target=%s",
+            principal.name,
+            action,
+            target,
+        )
+
+    @staticmethod
+    def _signed(principal: Principal, content: Any) -> Any:
+        return apply_signature(principal.member, content)
+
+    async def _check_channel(
+        self,
+        request: web.Request,
+        principal: Principal,
+        channel_id: Any,
+        *,
+        kind: str = "post",
+        allow_parent: bool = True,
+    ) -> web.Response | None:
+        """Enforce a member's channel allowlist (owner: unrestricted).
+
+        ``kind="post"`` checks post_channel_ids (empty = unrestricted).
+        ``kind="read"`` checks the union of post and watch lists (both
+        empty = unrestricted). A thread is allowed when its parent
+        channel/forum is on the list, unless allow_parent is False
+        (forum post creation is judged by the forum id itself).
+        """
+        member = principal.member
+        if member is None or not channel_id:
+            return None
+        if kind == "post":
+            allowed = member["post_channel_ids"]
+        else:
+            allowed = list(
+                dict.fromkeys(
+                    member["post_channel_ids"] + member["watch_channel_ids"]
+                )
+            )
+        if not allowed or str(channel_id) in allowed:
+            return None
+        if allow_parent:
+            client = _data(request.app["hass"]).get("discord_client")
+            if client is not None:
+                try:
+                    channel = await client.channel(str(channel_id))
+                except DiscordError:
+                    channel = {}
+                if str(channel.get("parent_id")) in allowed:
+                    return None
+        return self.json(
+            {"error": "channel is not in this member's allowlist"},
+            status_code=403,
+        )
 
     def _bridge(self, request: web.Request) -> DiscordBridgeClient | web.Response:
         client = _data(request.app["hass"]).get("bridge_client")
@@ -198,7 +352,8 @@ class HealthView(_BaseView):
     name = "api:discord_bridge:health"
 
     async def get(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "read")
+        if error is not None:
             return error
         client = self._bridge(request)
         if isinstance(client, web.Response):
@@ -214,13 +369,14 @@ class PendingView(_BaseView):
     name = "api:discord_bridge:pending"
 
     async def get(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "read")
+        if error is not None:
             return error
         client = self._bridge(request)
         if isinstance(client, web.Response):
             return client
         try:
-            messages = await client.pending()
+            messages = await client.pending(principal.author_id)
         except BridgeError as err:
             return self._error_response(err)
         return self.json({"messages": messages, "count": len(messages)})
@@ -231,7 +387,8 @@ class AckView(_BaseView):
     name = "api:discord_bridge:ack"
 
     async def post(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "read")
+        if error is not None:
             return error
         client = self._bridge(request)
         if isinstance(client, web.Response):
@@ -246,7 +403,9 @@ class AckView(_BaseView):
                 {"error": "ids (non-empty list) is required"}, status_code=400
             )
         try:
-            return self.json(await client.ack(ids))
+            result = await client.ack(ids, principal.author_id)
+            self._audit(principal, "ack", ids)
+            return self.json(result)
         except BridgeError as err:
             return self._error_response(err)
 
@@ -256,7 +415,8 @@ class SendView(_BaseView):
     name = "api:discord_bridge:send"
 
     async def post(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "post")
+        if error is not None:
             return error
         client = self._bridge(request)
         if isinstance(client, web.Response):
@@ -265,15 +425,20 @@ class SendView(_BaseView):
             body: dict[str, Any] = await request.json()
         except ValueError:
             return self.json({"error": "invalid JSON body"}, status_code=400)
+        if (error := await self._check_channel(
+            request, principal, body.get("channel_id"), kind="post"
+        )) is not None:
+            return error
         try:
             result = await client.send(
                 channel_id=body.get("channel_id", ""),
-                content=body.get("content", ""),
+                content=self._signed(principal, body.get("content", "")),
                 dedupe_id=body.get("dedupe_id", ""),
                 in_reply_to=body.get("in_reply_to"),
             )
         except BridgeError as err:
             return self._error_response(err)
+        self._audit(principal, "bridge_send", body.get("channel_id"))
         return self.json(result)
 
 
@@ -285,7 +450,8 @@ class DirectHealthView(_BaseView):
     name = "api:discord_bridge:direct:health"
 
     async def get(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "read")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -310,7 +476,8 @@ class DirectChannelsView(_BaseView):
         ).get("guild_id")
 
     async def get(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "read")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -324,10 +491,20 @@ class DirectChannelsView(_BaseView):
             channels = await client.channels(str(guild_id))
         except DiscordError as err:
             return self._error_response(err)
+        if principal.member is not None:
+            allowed = set(
+                principal.member["post_channel_ids"]
+                + principal.member["watch_channel_ids"]
+            )
+            if allowed:
+                channels = [
+                    c for c in channels if str(c.get("id")) in allowed
+                ]
         return self.json({"channels": channels})
 
     async def post(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "owner")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -360,6 +537,7 @@ class DirectChannelsView(_BaseView):
             )
         except DiscordError as err:
             return self._error_response(err)
+        self._audit(principal, "create_channel", channel.get("id"))
         return self.json(channel)
 
 
@@ -368,7 +546,8 @@ class DirectChannelView(_BaseView):
     name = "api:discord_bridge:direct:channel"
 
     async def get(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "read")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -378,6 +557,10 @@ class DirectChannelView(_BaseView):
             return self.json(
                 {"error": "channel_id is required"}, status_code=400
             )
+        if (error := await self._check_channel(
+            request, principal, channel_id, kind="read"
+        )) is not None:
+            return error
         try:
             channel = await client.channel(str(channel_id))
         except DiscordError as err:
@@ -385,7 +568,8 @@ class DirectChannelView(_BaseView):
         return self.json(channel)
 
     async def _edit(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "owner")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -453,6 +637,7 @@ class DirectChannelView(_BaseView):
                 )
         except DiscordError as err:
             return self._error_response(err)
+        self._audit(principal, "edit_channel", channel_id)
         return self.json(channel)
 
     async def post(self, request: web.Request) -> web.Response:
@@ -467,7 +652,8 @@ class DirectMessagesView(_BaseView):
     name = "api:discord_bridge:direct:messages"
 
     async def get(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "read")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -477,6 +663,10 @@ class DirectMessagesView(_BaseView):
             return self.json(
                 {"error": "channel_id is required"}, status_code=400
             )
+        if (error := await self._check_channel(
+            request, principal, channel_id, kind="read"
+        )) is not None:
+            return error
         try:
             limit = int(request.query.get("limit", 50))
         except ValueError:
@@ -498,18 +688,25 @@ class DirectNewView(_BaseView):
     name = "api:discord_bridge:direct:new"
 
     async def get(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "read")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
             return client
         data = _data(request.app["hass"])
-        channel_ids: list[str] = data.get("channel_ids") or []
+        channel_ids: list[str] = []
+        if principal.member is not None:
+            channel_ids = principal.member["watch_channel_ids"]
+        if not channel_ids:
+            channel_ids = data.get("channel_ids") or []
         if not channel_ids:
             return self.json(
                 {"error": "no watch channels configured"}, status_code=400
             )
-        cursors: dict[str, str] = data.get("cursors") or {}
+        cursors: dict[str, str] = (data.get("cursors") or {}).get(
+            principal.key, {}
+        )
         collected: list[dict[str, Any]] = []
         latest: dict[str, str | None] = {}
         try:
@@ -520,7 +717,9 @@ class DirectNewView(_BaseView):
                 latest[channel_id] = fresh[-1]["id"] if fresh else cursors.get(
                     channel_id
                 )
-                collected.extend(client.filter_author(fresh))
+                collected.extend(
+                    client.filter_author(fresh, principal.author_id)
+                )
         except DiscordError as err:
             return self._error_response(err)
         collected.sort(key=lambda m: int(m["id"]))
@@ -534,7 +733,8 @@ class DirectMarkReadView(_BaseView):
     name = "api:discord_bridge:direct:mark_read"
 
     async def post(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "read")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -551,13 +751,18 @@ class DirectMarkReadView(_BaseView):
                 status_code=400,
             )
         data = _data(request.app["hass"])
-        cursors: dict[str, str] = data.setdefault("cursors", {})
+        all_cursors: dict[str, dict[str, str]] = migrate_cursors(
+            data.setdefault("cursors", {})
+        )
+        data["cursors"] = all_cursors
+        cursors = all_cursors.setdefault(principal.key, {})
         current = cursors.get(str(channel_id))
         if current is None or int(str(message_id)) > int(current):
             cursors[str(channel_id)] = str(message_id)
         store: Store | None = data.get("store")
         if store is not None:
-            await store.async_save(cursors)
+            await store.async_save(all_cursors)
+        self._audit(principal, "mark_read", channel_id)
         return self.json(
             {"channel_id": str(channel_id), "cursor": cursors[str(channel_id)]}
         )
@@ -568,13 +773,14 @@ class DirectSendView(_BaseView):
     name = "api:discord_bridge:direct:send"
 
     async def post(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "post")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
             return client
         if (request.content_type or "").startswith("multipart/form-data"):
-            return await self._post_file(request, client)
+            return await self._post_file(request, client, principal)
         try:
             body: dict[str, Any] = await request.json()
         except ValueError:
@@ -584,17 +790,24 @@ class DirectSendView(_BaseView):
                 {"error": "channel_id and content are required"},
                 status_code=400,
             )
+        if (error := await self._check_channel(
+            request, principal, body["channel_id"], kind="post"
+        )) is not None:
+            return error
         try:
             result = await client.send(
                 channel_id=str(body["channel_id"]),
-                content=body["content"],
+                content=self._signed(principal, body["content"]),
                 in_reply_to=body.get("in_reply_to"),
             )
         except DiscordError as err:
             return self._error_response(err)
+        self._audit(principal, "send", body["channel_id"])
         return self.json(result)
 
-    async def _post_file(self, request: web.Request, client) -> web.Response:
+    async def _post_file(
+        self, request: web.Request, client, principal: Principal
+    ) -> web.Response:
         """Handle a multipart upload: fields channel_id, content,
         in_reply_to and one file part named ``file``."""
         try:
@@ -608,18 +821,23 @@ class DirectSendView(_BaseView):
                 {"error": "channel_id and a file part are required"},
                 status_code=400,
             )
+        if (error := await self._check_channel(
+            request, principal, channel_id, kind="post"
+        )) is not None:
+            return error
         data = upload.file.read()
         try:
             result = await client.send_file(
                 channel_id=str(channel_id),
                 filename=upload.filename or "file",
                 data=data,
-                content=form.get("content") or None,
+                content=self._signed(principal, form.get("content") or None),
                 content_type=upload.content_type,
                 in_reply_to=form.get("in_reply_to") or None,
             )
         except DiscordError as err:
             return self._error_response(err)
+        self._audit(principal, "send_file", channel_id)
         return self.json(result)
 
 
@@ -628,11 +846,25 @@ class DirectSearchView(_BaseView):
     name = "api:discord_bridge:direct:search"
 
     async def get(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "read")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
             return client
+        if principal.member is not None:
+            if not request.query.get("channel_id"):
+                return self.json(
+                    {"error": "channel_id is required for members"},
+                    status_code=400,
+                )
+            if (error := await self._check_channel(
+                request,
+                principal,
+                request.query.get("channel_id"),
+                kind="read",
+            )) is not None:
+                return error
         guild_id = request.query.get("guild_id") or _data(
             request.app["hass"]
         ).get("guild_id")
@@ -669,7 +901,8 @@ class DirectMessageEditView(_BaseView):
     name = "api:discord_bridge:direct:message:edit"
 
     async def post(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "owner")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -689,6 +922,7 @@ class DirectMessageEditView(_BaseView):
             )
         except DiscordError as err:
             return self._error_response(err)
+        self._audit(principal, "edit_message", body["message_id"])
         return self.json(result)
 
 
@@ -697,7 +931,8 @@ class DirectMessageDeleteView(_BaseView):
     name = "api:discord_bridge:direct:message:delete"
 
     async def post(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "owner")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -715,6 +950,7 @@ class DirectMessageDeleteView(_BaseView):
             )
         except DiscordError as err:
             return self._error_response(err)
+        self._audit(principal, "delete_message", body["message_id"])
         return self.json(result)
 
 
@@ -724,7 +960,8 @@ class _DirectReactionView(_BaseView):
     _action = "add_reaction"
 
     async def post(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "post")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -736,6 +973,10 @@ class _DirectReactionView(_BaseView):
             body, "channel_id", "message_id", "emoji"
         )) is not None:
             return error
+        if (error := await self._check_channel(
+            request, principal, body["channel_id"], kind="post"
+        )) is not None:
+            return error
         try:
             result = await getattr(client, self._action)(
                 str(body["channel_id"]),
@@ -744,6 +985,7 @@ class _DirectReactionView(_BaseView):
             )
         except DiscordError as err:
             return self._error_response(err)
+        self._audit(principal, self._action, body["message_id"])
         return self.json(result)
 
 
@@ -764,7 +1006,8 @@ class DirectReactionsView(_BaseView):
     name = "api:discord_bridge:direct:reactions"
 
     async def get(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "read")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -780,6 +1023,10 @@ class DirectReactionsView(_BaseView):
                 },
                 status_code=400,
             )
+        if (error := await self._check_channel(
+            request, principal, channel_id, kind="read"
+        )) is not None:
+            return error
         try:
             limit = int(request.query.get("limit", 100))
         except ValueError:
@@ -800,7 +1047,8 @@ class DirectPinsView(_BaseView):
     name = "api:discord_bridge:direct:pins"
 
     async def get(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "read")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -810,6 +1058,10 @@ class DirectPinsView(_BaseView):
             return self.json(
                 {"error": "channel_id is required"}, status_code=400
             )
+        if (error := await self._check_channel(
+            request, principal, channel_id, kind="read"
+        )) is not None:
+            return error
         try:
             limit = int(request.query.get("limit", 50))
         except ValueError:
@@ -833,7 +1085,8 @@ class _DirectPinView(_BaseView):
     _action = "pin_message"
 
     async def post(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "owner")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -851,6 +1104,7 @@ class _DirectPinView(_BaseView):
             )
         except DiscordError as err:
             return self._error_response(err)
+        self._audit(principal, self._action, body["message_id"])
         return self.json(result)
 
 
@@ -878,7 +1132,8 @@ class DirectEventsView(_BaseView):
         )
 
     async def get(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "read")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -895,7 +1150,8 @@ class DirectEventsView(_BaseView):
         return self.json({"events": events, "count": len(events)})
 
     async def post(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "owner")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -920,6 +1176,7 @@ class DirectEventsView(_BaseView):
             )
         except DiscordError as err:
             return self._error_response(err)
+        self._audit(principal, "create_event", event.get("id"))
         return self.json(event)
 
 
@@ -928,7 +1185,8 @@ class DirectPollView(_BaseView):
     name = "api:discord_bridge:direct:poll"
 
     async def get(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "read")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -940,6 +1198,10 @@ class DirectPollView(_BaseView):
                 {"error": "channel_id and message_id are required"},
                 status_code=400,
             )
+        if (error := await self._check_channel(
+            request, principal, channel_id, kind="read"
+        )) is not None:
+            return error
         try:
             result = await client.poll_results(
                 str(channel_id), str(message_id)
@@ -949,7 +1211,8 @@ class DirectPollView(_BaseView):
         return self.json(result)
 
     async def post(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "post")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -967,6 +1230,10 @@ class DirectPollView(_BaseView):
             return self.json(
                 {"error": "answers (list) is required"}, status_code=400
             )
+        if (error := await self._check_channel(
+            request, principal, body["channel_id"], kind="post"
+        )) is not None:
+            return error
         try:
             result = await client.send_poll(
                 channel_id=str(body["channel_id"]),
@@ -978,6 +1245,7 @@ class DirectPollView(_BaseView):
             )
         except DiscordError as err:
             return self._error_response(err)
+        self._audit(principal, "send_poll", body["channel_id"])
         return self.json(result)
 
 
@@ -986,7 +1254,8 @@ class DirectPollVotersView(_BaseView):
     name = "api:discord_bridge:direct:poll:voters"
 
     async def get(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "read")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -1002,6 +1271,10 @@ class DirectPollVotersView(_BaseView):
                 },
                 status_code=400,
             )
+        if (error := await self._check_channel(
+            request, principal, channel_id, kind="read"
+        )) is not None:
+            return error
         try:
             limit = int(request.query.get("limit", 100))
         except ValueError:
@@ -1022,7 +1295,8 @@ class DirectPollExpireView(_BaseView):
     name = "api:discord_bridge:direct:poll:expire"
 
     async def post(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "post")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -1036,12 +1310,17 @@ class DirectPollExpireView(_BaseView):
                 {"error": "channel_id and message_id are required"},
                 status_code=400,
             )
+        if (error := await self._check_channel(
+            request, principal, body["channel_id"], kind="post"
+        )) is not None:
+            return error
         try:
             result = await client.expire_poll(
                 str(body["channel_id"]), str(body["message_id"])
             )
         except DiscordError as err:
             return self._error_response(err)
+        self._audit(principal, "expire_poll", body["message_id"])
         return self.json(result)
 
 
@@ -1050,7 +1329,8 @@ class DirectForumView(_BaseView):
     name = "api:discord_bridge:direct:forum"
 
     async def get(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "read")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -1060,6 +1340,10 @@ class DirectForumView(_BaseView):
             return self.json(
                 {"error": "channel_id is required"}, status_code=400
             )
+        if (error := await self._check_channel(
+            request, principal, channel_id, kind="read"
+        )) is not None:
+            return error
         try:
             channel = await client.channel(str(channel_id))
         except DiscordError as err:
@@ -1072,7 +1356,8 @@ class DirectForumPostsView(_BaseView):
     name = "api:discord_bridge:direct:forum:posts"
 
     async def get(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "read")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -1089,6 +1374,10 @@ class DirectForumPostsView(_BaseView):
             return self.json(
                 {"error": "guild_id is required"}, status_code=400
             )
+        if (error := await self._check_channel(
+            request, principal, channel_id, kind="read"
+        )) is not None:
+            return error
         try:
             posts = await client.list_forum_posts(
                 str(guild_id), str(channel_id)
@@ -1098,7 +1387,8 @@ class DirectForumPostsView(_BaseView):
         return self.json({"posts": posts, "count": len(posts)})
 
     async def post(self, request: web.Request) -> web.Response:
-        if (error := self._authorize(request)) is not None:
+        principal, error = self._authorize(request, "post")
+        if error is not None:
             return error
         client = self._discord(request)
         if isinstance(client, web.Response):
@@ -1140,6 +1430,14 @@ class DirectForumPostsView(_BaseView):
                 {"error": "channel_id and title are required"},
                 status_code=400,
             )
+        if (error := await self._check_channel(
+            request,
+            principal,
+            channel_id,
+            kind="post",
+            allow_parent=False,
+        )) is not None:
+            return error
         tags = body.get("tags") or []
         if not isinstance(tags, list):
             return self.json(
@@ -1161,7 +1459,7 @@ class DirectForumPostsView(_BaseView):
                 result = await client.create_forum_post(
                     channel_id=str(channel_id),
                     title=str(title),
-                    content=body.get("content"),
+                    content=self._signed(principal, body.get("content")),
                     applied_tags=tag_ids,
                     filename=upload.filename or "file",
                     data=upload.file.read(),
@@ -1171,11 +1469,12 @@ class DirectForumPostsView(_BaseView):
                 result = await client.create_forum_post(
                     channel_id=str(channel_id),
                     title=str(title),
-                    content=body.get("content"),
+                    content=self._signed(principal, body.get("content")),
                     applied_tags=tag_ids,
                 )
         except DiscordError as err:
             return self._error_response(err)
+        self._audit(principal, "create_forum_post", result.get("id"))
         return self.json(result)
 
 
@@ -1247,11 +1546,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     domain_data["guild_id"] = data.get(CONF_GUILD_ID) or None
     domain_data["channel_ids"] = _parse_channel_ids(data.get(CONF_CHANNEL_IDS))
+    domain_data["author_id"] = data.get(CONF_AUTHOR_ID) or None
+    # Members live in options so they can be managed without
+    # reconfiguring the tokens in data.
+    domain_data["members"] = normalize_members(
+        (entry.options or {}).get(CONF_MEMBERS)
+    )
 
     store: Store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
     domain_data["store"] = store
     stored = await store.async_load()
-    domain_data["cursors"] = stored if isinstance(stored, dict) else {}
+    # Legacy flat {channel_id: message_id} cursors become the owner's.
+    domain_data["cursors"] = migrate_cursors(stored)
+
+    # Reload when options (members) change.
+    if hasattr(entry, "add_update_listener") and hasattr(
+        entry, "async_on_unload"
+    ):
+        entry.async_on_unload(
+            entry.add_update_listener(_async_update_listener)
+        )
 
     if not domain_data.get("views_registered"):
         for view in _VIEWS:
@@ -1268,9 +1582,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
+async def _async_update_listener(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> None:
+    """Reload the entry when its options (members) change."""
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry (views stay registered but return 503)."""
     domain_data = hass.data.get(DOMAIN, {})
-    for key in ("bridge_client", "discord_client", "guild_id", "channel_ids"):
+    for key in (
+        "bridge_client",
+        "discord_client",
+        "guild_id",
+        "channel_ids",
+        "author_id",
+        "members",
+    ):
         domain_data.pop(key, None)
     return True

@@ -93,6 +93,10 @@ from urllib.parse import quote
 
 import aiohttp
 
+# Sentinel: "use the client's configured author_id" as opposed to an
+# explicit None, which means "no author filter".
+_USE_CONFIGURED = object()
+
 API_BASE = "https://discord.com/api/v10"
 MAX_FILE_BYTES = 25 * 1024 * 1024  # Discord bot upload limit
 
@@ -614,11 +618,23 @@ class DiscordClient:
         return collected
 
     def filter_author(
-        self, messages: list[dict[str, Any]]
+        self,
+        messages: list[dict[str, Any]],
+        author_id: Any = _USE_CONFIGURED,
     ) -> list[dict[str, Any]]:
-        if not self._author_id:
+        """Keep only the given author's messages (all if unfiltered).
+
+        ``author_id`` defaults to the client's configured author; pass a
+        member's Discord user id to filter for that member instead, or
+        None for no filtering.
+        """
+        if author_id is _USE_CONFIGURED:
+            author = self._author_id
+        else:
+            author = str(author_id) if author_id else None
+        if not author:
             return list(messages)
-        return [m for m in messages if str(m.get("author_id")) == self._author_id]
+        return [m for m in messages if str(m.get("author_id")) == author]
 
     async def send(
         self,

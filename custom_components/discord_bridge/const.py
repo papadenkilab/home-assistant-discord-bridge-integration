@@ -15,6 +15,10 @@ CONF_CHANNEL_IDS = "channel_ids"
 CONF_AUTHOR_ID = "author_id"
 CONF_REQUIRE_ADMIN = "require_admin"
 
+# Multi-user members (stored in the config entry options; see members.py)
+CONF_MEMBERS = "members"
+MEMBER_TOKEN_HEADER = "X-Discord-Bridge-Token"
+
 DEFAULT_BRIDGE_URL = "http://127.0.0.1:8765"
 DEFAULT_REQUIRE_ADMIN = True
 

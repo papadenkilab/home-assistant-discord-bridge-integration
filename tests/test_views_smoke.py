@@ -36,8 +36,27 @@ def _install_ha_stubs() -> None:
         def __init_subclass__(cls, domain=None, **kwargs):
             super().__init_subclass__()
 
+    class OptionsFlow:
+        def async_show_menu(self, step_id=None, menu_options=None):
+            return {"type": "menu", "step_id": step_id,
+                    "menu_options": menu_options}
+
+        def async_show_form(self, step_id=None, data_schema=None,
+                            errors=None, description_placeholders=None):
+            return {"type": "form", "step_id": step_id,
+                    "errors": errors or {},
+                    "description_placeholders":
+                        description_placeholders or {}}
+
+        def async_create_entry(self, title=None, data=None):
+            return {"type": "create_entry", "title": title, "data": data}
+
+        def async_abort(self, reason=None):
+            return {"type": "abort", "reason": reason}
+
     config_entries.ConfigEntry = ConfigEntry
     config_entries.ConfigFlow = ConfigFlow
+    config_entries.OptionsFlow = OptionsFlow
     config_entries.ConfigFlowResult = dict
 
     core = types.ModuleType("homeassistant.core")
@@ -113,9 +132,10 @@ class FakeUser:
 
 class FakeRequest:
     def __init__(self, hass, user, body=None, form=None, content_type=None,
-                 query=None):
+                 query=None, headers=None):
         self.app = {"hass": hass}
         self.query = query or {}
+        self.headers = headers or {}
         self._user = user
         self._body = body
         self._form = form
@@ -135,7 +155,8 @@ class FakeRequest:
 
 class FakeHass:
     def __init__(self, client):
-        self.data = {DOMAIN: {"bridge_client": client, "require_admin": True}}
+        self.data = {DOMAIN: {"bridge_client": client, "require_admin": True,
+                              "author_id": "111", "members": []}}
         self.session = None
 
 
@@ -214,6 +235,8 @@ class FakeDirectHass:
                 "require_admin": True,
                 "guild_id": GUILD,
                 "channel_ids": [CHANNEL],
+                "author_id": "111",
+                "members": [],
                 "cursors": {},
                 "store": self.store,
             }
@@ -242,7 +265,7 @@ async def test_direct_new_filters_author_and_mark_read_advances():
         )
         response = await DirectMarkReadView().post(mark)
         assert json.loads(response.text)["cursor"] == "102"
-        assert hass.store.saved == {CHANNEL: "102"}
+        assert hass.store.saved == {"owner": {CHANNEL: "102"}}
 
         response = await DirectNewView().get(FakeRequest(hass, admin))
         payload = json.loads(response.text)

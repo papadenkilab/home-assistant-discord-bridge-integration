@@ -19,6 +19,10 @@ from typing import Any
 
 import aiohttp
 
+# Sentinel: "use the client's configured author_id" as opposed to an
+# explicit None, which means "no author filter".
+_USE_CONFIGURED = object()
+
 
 class BridgeError(Exception):
     """Error talking to the bridge.
@@ -92,14 +96,29 @@ class DiscordBridgeClient:
 
     # -- filtering -------------------------------------------------------
 
-    def filter_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Keep only this consumer's messages (all of them if unfiltered)."""
-        if not self._author_id:
+    def _resolve_author(self, author_id: Any) -> str | None:
+        if author_id is _USE_CONFIGURED:
+            return self._author_id
+        return str(author_id) if author_id else None
+
+    def filter_messages(
+        self,
+        messages: list[dict[str, Any]],
+        author_id: Any = _USE_CONFIGURED,
+    ) -> list[dict[str, Any]]:
+        """Keep only the given author's messages (all if unfiltered).
+
+        ``author_id`` defaults to the client's configured author; pass a
+        member's Discord user id to filter for that member instead, or
+        None for no filtering.
+        """
+        author = self._resolve_author(author_id)
+        if not author:
             return list(messages)
         return [
             msg
             for msg in messages
-            if str(msg.get("author_id")) == self._author_id
+            if str(msg.get("author_id")) == author
         ]
 
     # -- bridge endpoints -------------------------------------------------
@@ -114,11 +133,15 @@ class DiscordBridgeClient:
         messages = payload.get("messages", [])
         return messages if isinstance(messages, list) else []
 
-    async def pending(self) -> list[dict[str, Any]]:
-        """Queued messages for this consumer only."""
-        return self.filter_messages(await self.pending_raw())
+    async def pending(
+        self, author_id: Any = _USE_CONFIGURED
+    ) -> list[dict[str, Any]]:
+        """Queued messages for the given author only."""
+        return self.filter_messages(await self.pending_raw(), author_id)
 
-    async def ack(self, ids: list[int]) -> dict[str, Any]:
+    async def ack(
+        self, ids: list[int], author_id: Any = _USE_CONFIGURED
+    ) -> dict[str, Any]:
         """Acknowledge queue ids, refusing ids that are not ours.
 
         The bridge itself lets any token holder ack any id, so we first
@@ -133,7 +156,7 @@ class DiscordBridgeClient:
                 requested.append(int(value))
             except (TypeError, ValueError):
                 continue
-        visible = await self.pending()
+        visible = await self.pending(author_id)
         allowed = {int(msg["id"]) for msg in visible if "id" in msg}
         own = [queue_id for queue_id in requested if queue_id in allowed]
         skipped = [queue_id for queue_id in requested if queue_id not in allowed]
