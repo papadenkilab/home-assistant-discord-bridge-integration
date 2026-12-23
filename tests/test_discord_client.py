@@ -250,6 +250,18 @@ class StubDiscord:
             for thread in self.threads:
                 if thread["id"] == cid:
                     thread["applied_tags"] = list(body["applied_tags"])
+        if "archived" in body:
+            channel.setdefault("thread_metadata", {})["archived"] = (
+                body["archived"]
+            )
+            for thread in self.threads:
+                if thread["id"] == cid:
+                    thread["thread_metadata"]["archived"] = body["archived"]
+        if "flags" in body:
+            channel["flags"] = body["flags"]
+            for thread in self.threads:
+                if thread["id"] == cid:
+                    thread["flags"] = body["flags"]
         return web.json_response(channel)
 
     async def create_thread(self, request):
@@ -288,6 +300,8 @@ class StubDiscord:
             "id": thread["id"], "name": thread["name"], "type": 11,
             "parent_id": cid, "topic": None, "available_tags": [],
             "applied_tags": list(thread["applied_tags"]),
+            "flags": 0,
+            "thread_metadata": {"archived": False, "locked": False},
         }
         return web.json_response(thread, status=201)
 
@@ -779,6 +793,55 @@ async def test_edit_channel_rename_and_topic(stub):
     }
     with pytest.raises(DiscordError):
         await client.edit_channel(CHANNEL)
+
+
+@pytest.mark.asyncio
+async def test_edit_channel_archive_and_restore_thread(stub):
+    server, session, base = stub
+    client = make_client(session, base)
+    post = await client.create_forum_post(
+        FORUM, "作品", content="本文", applied_tags=["t1"]
+    )
+    archived = await client.edit_channel(post["id"], archived=True)
+    assert server.last_patch_body == {"archived": True}
+    assert archived["archived"] is True
+    restored = await client.edit_channel(post["id"], archived=False)
+    assert server.last_patch_body == {"archived": False}
+    assert restored["archived"] is False
+
+
+@pytest.mark.asyncio
+async def test_edit_channel_pin_post_keeps_other_flags(stub):
+    server, session, base = stub
+    client = make_client(session, base)
+    post = await client.create_forum_post(
+        FORUM, "入口", content="使い方", applied_tags=["t1"]
+    )
+    # Pretend another flag bit (1 << 4) is already set on the post.
+    server.channel_store[post["id"]]["flags"] = 1 << 4
+    pinned = await client.edit_channel(post["id"], pinned=True)
+    assert server.last_patch_body == {"flags": (1 << 4) | (1 << 1)}
+    assert pinned["pinned"] is True
+    assert pinned["flags"] == (1 << 4) | (1 << 1)
+    unpinned = await client.edit_channel(post["id"], pinned=False)
+    assert server.last_patch_body == {"flags": 1 << 4}
+    assert unpinned["pinned"] is False
+
+
+@pytest.mark.asyncio
+async def test_edit_channel_unarchive_and_pin_together(stub):
+    server, session, base = stub
+    client = make_client(session, base)
+    post = await client.create_forum_post(
+        FORUM, "入口", content="使い方", applied_tags=["t1"]
+    )
+    await client.edit_channel(post["id"], archived=True)
+    updated = await client.edit_channel(
+        post["id"], archived=False, pinned=True
+    )
+    assert server.last_patch_body == {"archived": False, "flags": 1 << 1}
+    assert updated["archived"] is False
+    assert updated["pinned"] is True
 
 
 @pytest.mark.asyncio

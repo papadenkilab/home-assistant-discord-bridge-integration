@@ -51,12 +51,16 @@ with the add-on's queue or another assistant:
   GET  /api/discord_bridge/direct/channel?channel_id=
   POST /api/discord_bridge/direct/channel
        {channel_id, name?, topic?, parent_id?, position?,
-        tags?: [names] | available_tags?: [...] | applied_tags?: [names]}
+        tags?: [names] | available_tags?: [...] | applied_tags?: [names],
+        archived?: bool, pinned?: bool}
        Modifies a channel (also available as PATCH). ``tags`` replaces
        a forum's tags by name, preserving existing tag ids; use
        ``available_tags`` for the raw Discord form. ``applied_tags``
        replaces the tags on one forum post (thread), resolved by name
-       against the parent forum.
+       against the parent forum. ``archived`` archives or restores a
+       thread; ``pinned`` pins or unpins a forum post in its forum.
+       Restoring runs before the other edits, archiving after them,
+       so they can be combined with renames and tag changes.
   POST /api/discord_bridge/direct/poll
        {channel_id, question, answers: [text | {text, emoji_name}],
         duration_hours?, allow_multiselect?, content?}
@@ -599,58 +603,58 @@ class DirectChannelView(_BaseView):
             return self.json(
                 {"error": "channel_id is required"}, status_code=400
             )
+        archived = body.get("archived")
+        pinned = body.get("pinned")
+        for key, value in (("archived", archived), ("pinned", pinned)):
+            if value is not None and not isinstance(value, bool):
+                return self.json(
+                    {"error": f"{key} must be a boolean"}, status_code=400
+                )
         try:
+            channel = None
+            # Plain edits go first. Restoring an archived thread is
+            # part of this step so later tag edits are accepted;
+            # archiving is deferred to the end for the same reason.
+            plain: dict[str, Any] = {
+                key: body.get(key)
+                for key in ("name", "topic", "parent_id", "position")
+                if body.get(key) is not None
+            }
+            if archived is False:
+                plain["archived"] = False
+            if pinned is not None and archived is not True:
+                plain["pinned"] = pinned
+            if (
+                body.get("available_tags") is not None
+                and body.get("applied_tags") is None
+                and body.get("tags") is None
+            ):
+                plain["available_tags"] = body["available_tags"]
+            if plain:
+                channel = await client.edit_channel(
+                    str(channel_id), **plain
+                )
             if body.get("applied_tags") is not None:
                 # A forum post (thread): replace its tags, resolving
-                # names against the parent forum. Other edits go first,
-                # so the response reflects the final state.
-                if (
-                    body.get("name") is not None
-                    or body.get("topic") is not None
-                    or body.get("parent_id") is not None
-                    or body.get("position") is not None
-                ):
-                    await client.edit_channel(
-                        str(channel_id),
-                        name=body.get("name"),
-                        topic=body.get("topic"),
-                        parent_id=body.get("parent_id"),
-                        position=body.get("position"),
-                    )
+                # names against the parent forum.
                 channel = await client.set_thread_tags(
                     str(channel_id), body["applied_tags"]
-                )
-            elif body.get("tags") is not None and (
-                body.get("name") is not None
-                or body.get("topic") is not None
-                or body.get("parent_id") is not None
-                or body.get("position") is not None
-            ):
-                # Apply the other edits first, then the tag replacement,
-                # so the response reflects the final state.
-                await client.edit_channel(
-                    str(channel_id),
-                    name=body.get("name"),
-                    topic=body.get("topic"),
-                    parent_id=body.get("parent_id"),
-                    position=body.get("position"),
-                )
-                channel = await client.set_forum_tags(
-                    str(channel_id), body["tags"]
                 )
             elif body.get("tags") is not None:
                 channel = await client.set_forum_tags(
                     str(channel_id), body["tags"]
                 )
-            else:
+            if archived is True:
+                final: dict[str, Any] = {"archived": True}
+                if pinned is not None:
+                    final["pinned"] = pinned
                 channel = await client.edit_channel(
-                    str(channel_id),
-                    name=body.get("name"),
-                    topic=body.get("topic"),
-                    parent_id=body.get("parent_id"),
-                    position=body.get("position"),
-                    available_tags=body.get("available_tags"),
+                    str(channel_id), **final
                 )
+            if channel is None:
+                # Nothing usable was given; let edit_channel raise
+                # its "nothing to change" error.
+                channel = await client.edit_channel(str(channel_id))
         except DiscordError as err:
             return self._error_response(err)
         self._audit(principal, "edit_channel", channel_id)

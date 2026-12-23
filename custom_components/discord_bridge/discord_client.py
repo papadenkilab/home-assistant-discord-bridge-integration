@@ -39,9 +39,13 @@ Discord REST recap (API v10):
        Creates a channel (type 15 creates a forum). Requires the
        Manage Channels permission; Discord returns 403 without it.
   PATCH /channels/{channel_id}
-       {name?, topic?, parent_id?, position?, available_tags?, ...}
+       {name?, topic?, parent_id?, position?, available_tags?,
+        applied_tags?, archived?, flags?, ...}
        Modifies a channel (rename, retopic, move, retag a forum).
-       Also requires Manage Channels.
+       On a thread (a forum post) ``archived`` archives or restores
+       it, and ``flags`` bit 1 (PINNED, 1 << 1) pins or unpins the
+       post in its forum. Also requires Manage Channels (threads:
+       Manage Threads).
   POST /channels/{channel_id}/messages with a ``poll`` object
        {question: {text}, answers: [{poll_media: {text, emoji?}}],
         duration (hours, 1-768, default 24), allow_multiselect,
@@ -99,6 +103,9 @@ _USE_CONFIGURED = object()
 
 API_BASE = "https://discord.com/api/v10"
 MAX_FILE_BYTES = 25 * 1024 * 1024  # Discord bot upload limit
+
+# Channel flag: a forum post (thread) pinned in its forum channel.
+CHANNEL_FLAG_PINNED = 1 << 1
 
 
 class DiscordError(Exception):
@@ -219,7 +226,13 @@ def normalize_tag(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def normalize_channel(raw: dict[str, Any]) -> dict[str, Any]:
-    """Trim a channel object; forum channels include their tags."""
+    """Trim a channel object; forum channels include their tags.
+
+    Threads (forum posts) also report ``archived`` (from
+    ``thread_metadata``), ``flags`` and the derived ``pinned``.
+    """
+    metadata = raw.get("thread_metadata") or {}
+    flags = int(raw.get("flags") or 0)
     return {
         "id": raw.get("id"),
         "name": raw.get("name"),
@@ -229,6 +242,10 @@ def normalize_channel(raw: dict[str, Any]) -> dict[str, Any]:
         "available_tags": [
             normalize_tag(t) for t in raw.get("available_tags") or []
         ],
+        "applied_tags": raw.get("applied_tags") or [],
+        "archived": metadata.get("archived", raw.get("archived", False)),
+        "flags": flags,
+        "pinned": bool(flags & CHANNEL_FLAG_PINNED),
     }
 
 
@@ -246,6 +263,8 @@ def normalize_thread(raw: dict[str, Any]) -> dict[str, Any]:
         "member_count": raw.get("member_count"),
         "archived": metadata.get("archived", raw.get("archived", False)),
         "locked": metadata.get("locked", raw.get("locked", False)),
+        "flags": int(raw.get("flags") or 0),
+        "pinned": bool(int(raw.get("flags") or 0) & CHANNEL_FLAG_PINNED),
     }
 
 
@@ -432,6 +451,8 @@ class DiscordClient:
         position: int | None = None,
         available_tags: list[Any] | None = None,
         applied_tags: list[str] | None = None,
+        archived: bool | None = None,
+        pinned: bool | None = None,
     ) -> dict[str, Any]:
         """Modify a channel: rename, topic, parent, position, tags.
 
@@ -441,6 +462,12 @@ class DiscordClient:
         name-based convenience version). ``applied_tags`` replaces the
         tags on a thread (a forum post) and takes tag ids; see
         set_thread_tags for the name-based convenience version.
+
+        ``archived`` archives (True) or restores (False) a thread.
+        ``pinned`` pins or unpins a forum post: Discord carries this
+        in the channel ``flags`` bitfield, so the current flags are
+        read first and only the PINNED bit is flipped, leaving any
+        other bits untouched.
         """
         body: dict[str, Any] = {}
         if name is not None:
@@ -468,6 +495,16 @@ class DiscordClient:
                     "a forum post can have at most 5 tags", status=400
                 )
             body["applied_tags"] = [str(t) for t in applied_tags]
+        if archived is not None:
+            body["archived"] = bool(archived)
+        if pinned is not None:
+            current = await self.channel(channel_id)
+            flags = int(current.get("flags") or 0)
+            if pinned:
+                flags |= CHANNEL_FLAG_PINNED
+            else:
+                flags &= ~CHANNEL_FLAG_PINNED
+            body["flags"] = flags
         if not body:
             raise DiscordError(
                 "nothing to change: give at least one field", status=400

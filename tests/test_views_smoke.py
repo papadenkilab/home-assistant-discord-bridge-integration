@@ -479,6 +479,44 @@ async def test_direct_edit_channel_view_sets_thread_tags():
         assert response.status == 400
 
 
+        # Archive + retag in one call: tags are applied, then the
+        # post is archived; the response shows the final state.
+        archive = {
+            "channel_id": post["id"],
+            "applied_tags": ["画像"],
+            "archived": True,
+        }
+        response = await DirectChannelView().patch(
+            FakeRequest(hass, admin, body=archive)
+        )
+        assert response.status == 200
+        payload = json.loads(response.text)
+        assert payload["archived"] is True
+        assert payload["applied_tags"] == ["t1"]
+
+        # Restore + pin in one call.
+        restore = {
+            "channel_id": post["id"], "archived": False, "pinned": True,
+        }
+        response = await DirectChannelView().patch(
+            FakeRequest(hass, admin, body=restore)
+        )
+        assert response.status == 200
+        payload = json.loads(response.text)
+        assert payload["archived"] is False
+        assert payload["pinned"] is True
+
+        # Non-boolean archived / pinned are rejected.
+        for bad_body in (
+            {"channel_id": post["id"], "archived": "yes"},
+            {"channel_id": post["id"], "pinned": 1},
+        ):
+            response = await DirectChannelView().patch(
+                FakeRequest(hass, admin, body=bad_body)
+            )
+            assert response.status == 400
+
+
 @pytest.mark.asyncio
 async def test_direct_poll_lifecycle_views():
     server = StubDiscord()

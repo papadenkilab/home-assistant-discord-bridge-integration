@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.0 - 2026-12-24
+
+スレッド（フォーラム投稿）のアーカイブ・ピン留めに対応。
+
+- `POST` / `PATCH /api/discord_bridge/direct/channel` に `archived`（スレッドのアーカイブ／復帰）と `pinned`（フォーラム投稿のピン留め／解除）を追加。ピン留めはチャンネル `flags` の PINNED ビットだけを切り替え、他のビットは保持する
+- 改名・タグ付け替えとの併用可（復帰は先に、アーカイブは最後に適用）。`archived` / `pinned` が真偽値でない場合は 400
+- チャンネル取得の応答に `archived` / `flags` / `pinned` / `applied_tags` を追加
+- テスト 62 件（スタブ相手）
+
 ## 1.3.1 - 2026-12-11
 
 - 添付アップロードの上限を Discord の 25MiB まで使えるよう、添付ビューで Home Assistant 本体のリクエストボディ上限（16MiB）を 27MiB へ引き上げ。あわせて README に、リバースプロキシ側（NGINX アドオンの `client_max_body_size_megabytes`、既定1）の設定手順を明記
