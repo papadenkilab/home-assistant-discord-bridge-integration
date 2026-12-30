@@ -11,6 +11,7 @@ Members are stored in the config entry's options as a list of dicts::
         "post_channel_ids": ["557"],
         "signature": True,
         "signature_name": "",  # signature label; empty = member name
+        "ha_user_id": "",  # optional HA user id mapped to this member
     }
 
 Only the SHA-256 hash of a member token is ever stored. The plain token
@@ -24,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import secrets
 from typing import Any
 
@@ -85,6 +87,7 @@ def normalize_member(raw: Any) -> dict[str, Any] | None:
         "post_channel_ids": parse_id_list(raw.get("post_channel_ids")),
         "signature": bool(raw.get("signature", True)),
         "signature_name": str(raw.get("signature_name") or "").strip(),
+        "ha_user_id": str(raw.get("ha_user_id") or "").strip(),
     }
 
 
@@ -94,11 +97,19 @@ def normalize_members(raw: Any) -> list[dict[str, Any]]:
         return []
     members = []
     seen: set[str] = set()
+    seen_ha: set[str] = set()
     for item in raw:
         member = normalize_member(item)
         if member is None or member["name"] in seen:
             continue
         seen.add(member["name"])
+        # One HA user maps to at most one member; later duplicates
+        # lose the mapping rather than the whole member entry.
+        if member["ha_user_id"]:
+            if member["ha_user_id"] in seen_ha:
+                member = {**member, "ha_user_id": ""}
+            else:
+                seen_ha.add(member["ha_user_id"])
         members.append(member)
     return members
 
@@ -113,6 +124,7 @@ def update_member(
     post_channel_ids: Any,
     signature: Any,
     signature_name: Any = "",
+    ha_user_id: Any = "",
 ) -> list[dict[str, Any]] | None:
     """Return a new member list with one member's settings replaced.
 
@@ -143,6 +155,7 @@ def update_member(
                 "post_channel_ids": parse_id_list(post_channel_ids),
                 "signature": bool(signature),
                 "signature_name": str(signature_name or "").strip(),
+                "ha_user_id": str(ha_user_id or "").strip(),
             }
         )
     return updated if found else None
@@ -161,6 +174,50 @@ def find_member_by_token(
         if verify_token(token, member["token_hash"]):
             found = member
     return found
+
+
+def find_member_by_ha_user(
+    members: list[dict[str, Any]], ha_user_id: Any
+) -> dict[str, Any] | None:
+    """Return the member mapped to a Home Assistant user id, if any."""
+    wanted = str(ha_user_id or "").strip()
+    if not wanted:
+        return None
+    for member in members:
+        if str(member.get("ha_user_id") or "").strip() == wanted:
+            return member
+    return None
+
+
+def signature_label(member: dict[str, Any] | None) -> str:
+    """Signature footer label for a member ("" when disabled)."""
+    if member is None or not member.get("signature", True):
+        return ""
+    label = str(member.get("signature_name") or "").strip()
+    return label or str(member.get("name") or "").strip()
+
+
+def apply_signature_label(label: str, content: Any) -> Any:
+    """Append ``— label`` to content; empty content becomes the footer.
+
+    Attachment-only and poll posts have no text of their own, so the
+    signature itself becomes the content instead of being dropped.
+    Re-applying the same footer (e.g. editing a signed post) is a
+    no-op so signatures never stack.
+    """
+    label = str(label or "").strip()
+    if not label:
+        return content
+    footer = f"— {label}"
+    if content is None or (isinstance(content, str) and not content.strip()):
+        return footer
+    if not isinstance(content, str):
+        return content
+    # Already signed (by anyone): never stack a second footer. This
+    # also keeps edits of signed posts attributed to the original.
+    if re.search(r"(?:^|\n\n)— [^\n]+$", content.rstrip()):
+        return content
+    return f"{content}\n\n{footer}"
 
 
 def migrate_cursors(raw: Any) -> dict[str, dict[str, str]]:
@@ -194,11 +251,8 @@ def migrate_cursors(raw: Any) -> dict[str, dict[str, str]]:
 def apply_signature(member: dict[str, Any] | None, content: Any) -> Any:
     """Append the member signature to post content when enabled.
 
-    Empty content (attachment-only posts) is left untouched.
+    Empty content (attachment-only posts) becomes the signature
+    footer alone, so a signature-enabled member can never post
+    unsigned through this path.
     """
-    if member is None or not member.get("signature", True):
-        return content
-    if not isinstance(content, str) or not content.strip():
-        return content
-    label = str(member.get("signature_name") or "").strip()
-    return f"{content}\n\n— {label or member['name']}"
+    return apply_signature_label(signature_label(member), content)

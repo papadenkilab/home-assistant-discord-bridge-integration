@@ -461,6 +461,7 @@ class StubDiscord:
         self._check(request)
         mid = request.match_info["mid"]
         body = await request.json()
+        self.last_patch_body = body
         for message in self.messages:
             if message["id"] == mid:
                 message["content"] = body.get("content", "")

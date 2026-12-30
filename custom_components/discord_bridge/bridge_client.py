@@ -52,17 +52,24 @@ class DiscordBridgeClient:
         base_url: str,
         queue_token: str,
         author_id: str | None = None,
+        internal_token: str | None = None,
     ) -> None:
         self._session = session
         self._base_url = base_url.rstrip("/")
         self._token = queue_token
         self._author_id = str(author_id) if author_id else None
+        self._internal_token = (internal_token or "").strip()
 
     # -- helpers ---------------------------------------------------------
 
     @property
     def _headers(self) -> dict[str, str]:
-        return {"X-Queue-Token": self._token}
+        headers = {"X-Queue-Token": self._token}
+        if self._internal_token:
+            # Identifies this integration to the add-on as the owner
+            # path, distinct from anyone holding the queue token.
+            headers["X-Bridge-Internal-Token"] = self._internal_token
+        return headers
 
     async def _request(
         self, method: str, path: str, **kwargs: Any
@@ -174,6 +181,7 @@ class DiscordBridgeClient:
         content: str,
         dedupe_id: str,
         in_reply_to: str | None = None,
+        member_token: str | None = None,
     ) -> dict[str, Any]:
         """POST /send on the bridge.
 
@@ -192,6 +200,12 @@ class DiscordBridgeClient:
         }
         if in_reply_to:
             payload["in_reply_to"] = str(in_reply_to)
+        headers = self._headers
+        if member_token:
+            # Forward the caller's member token so the add-on can
+            # attribute (and sign) the post as that member instead
+            # of treating it as an anonymous queue-token send.
+            headers = {**headers, "X-Discord-Bridge-Token": member_token}
         return await self._request(
-            "POST", "/send", headers=self._headers, json=payload
+            "POST", "/send", headers=headers, json=payload
         )

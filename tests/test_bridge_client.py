@@ -45,6 +45,8 @@ class StubBridge:
         self.messages = [dict(m) for m in MESSAGES]
         self.done = set()
         self.sent = {}
+        self.last_send_headers = {}
+        self.last_send_body = None
         self.app = web.Application()
         self.app.router.add_get("/health", self.health)
         self.app.router.add_get("/pending", self.pending)
@@ -77,7 +79,9 @@ class StubBridge:
 
     async def send(self, request):
         self._check(request)
+        self.last_send_headers = dict(request.headers)
         body = await request.json()
+        self.last_send_body = body
         if not all(body.get(k) for k in ("channel_id", "content", "dedupe_id")):
             return web.json_response(
                 {"error": "channel_id, content and dedupe_id are required"},
@@ -155,3 +159,21 @@ async def test_send_requires_dedupe_id(stub):
     client = DiscordBridgeClient(session, base_url, TOKEN)
     with pytest.raises(BridgeError):
         await client.send("c1", "hello", dedupe_id="")
+
+
+@pytest.mark.asyncio
+async def test_send_forwards_member_and_internal_tokens(stub):
+    bridge, session, base_url = stub
+    client = DiscordBridgeClient(
+        session, base_url, TOKEN, internal_token="internal-secret"
+    )
+    await client.send(
+        "c1", "hello\n\n— family-a", dedupe_id="reply-d2",
+        member_token="member-secret",
+    )
+    assert bridge.last_send_headers["X-Bridge-Internal-Token"] == (
+        "internal-secret"
+    )
+    assert bridge.last_send_headers["X-Discord-Bridge-Token"] == (
+        "member-secret"
+    )

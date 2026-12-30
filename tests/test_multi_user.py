@@ -40,6 +40,7 @@ from custom_components.discord_bridge import (  # noqa: E402
     DirectSendView,
     DOMAIN,
     PendingView,
+    SendView,
 )
 from custom_components.discord_bridge.bridge_client import (  # noqa: E402
     DiscordBridgeClient,
@@ -131,6 +132,7 @@ def test_normalize_members_defaults_and_fail_safe():
     assert result[0]["watch_channel_ids"] == ["1", "2"]
     assert result[0]["signature"] is True
     assert result[0]["signature_name"] == ""
+    assert result[0]["ha_user_id"] == ""
     assert members_mod.normalize_members(None) == []
 
 
@@ -150,8 +152,14 @@ def test_signature_appending():
     assert members_mod.apply_signature(member, "hello") == (
         "hello\n\n— family-a"
     )
-    assert members_mod.apply_signature(member, "") == ""
-    assert members_mod.apply_signature(member, None) is None
+    # Attachment-only / poll posts: the footer becomes the content.
+    assert members_mod.apply_signature(member, "") == "— family-a"
+    assert members_mod.apply_signature(member, None) == "— family-a"
+    assert members_mod.apply_signature(member, "  ") == "— family-a"
+    # Re-applying the same footer never stacks (edit path).
+    assert members_mod.apply_signature(
+        member, "hello\n\n— family-a"
+    ) == "hello\n\n— family-a"
     assert members_mod.apply_signature(poster(signature=False), "hi") == "hi"
     labelled = poster(signature_name="family-a's assistant")
     assert members_mod.apply_signature(labelled, "hi") == (
@@ -184,6 +192,7 @@ def test_update_member_preserves_name_and_token():
         "post_channel_ids": [],
         "signature": False,
         "signature_name": "family-a's assistant",
+        "ha_user_id": "",
     }
     # The other member and the input list are untouched.
     assert updated[1] == members[1]
@@ -245,7 +254,7 @@ async def test_options_flow_edit_member_keeps_token():
     assert edited["signature_name"] == "family-a's assistant"
     assert edited["post_channel_ids"] == []
     assert edited["token_hash"] == poster()["token_hash"]
-    assert other == {**reader(), "signature_name": ""}
+    assert other == {**reader(), "signature_name": "", "ha_user_id": ""}
 
 
 # ---------------------------------------------------------------- auth
@@ -655,3 +664,183 @@ async def test_options_flow_add_show_remove_reissue():
     flow.config_entry = FakeEntry(created["data"])
     result = await flow.async_step_remove_member({"name": "family-a"})
     assert result == {"type": "abort", "reason": "no_members"}
+
+
+# ------------------------------------------------------- signature routes
+
+
+@pytest.mark.asyncio
+async def test_owner_path_signed_when_members_exist():
+    server = StubDiscord()
+    async with TestClient(TestServer(server.app)) as http_client:
+        hass = direct_hass(await direct_client(http_client), [poster()])
+        admin = FakeUser(is_admin=True, user_id="ha-owner", name="Owner Name")
+        response = await DirectSendView().post(
+            FakeRequest(
+                hass, admin, body={"channel_id": CHANNEL, "content": "hi"}
+            )
+        )
+        assert response.status == 200
+        assert server.last_send_body["content"] == "hi\n\n— Owner Name"
+
+        # A configured owner label wins over the HA user name.
+        hass.data[DOMAIN]["owner_signature_name"] = "owner-label"
+        response = await DirectSendView().post(
+            FakeRequest(
+                hass, admin, body={"channel_id": CHANNEL, "content": "hi"}
+            )
+        )
+        assert response.status == 200
+        assert server.last_send_body["content"] == "hi\n\n— owner-label"
+
+
+@pytest.mark.asyncio
+async def test_owner_path_legacy_unsigned_without_members():
+    server = StubDiscord()
+    async with TestClient(TestServer(server.app)) as http_client:
+        hass = direct_hass(await direct_client(http_client), [])
+        admin = FakeUser(is_admin=True, user_id="ha-owner", name="Owner Name")
+        response = await DirectSendView().post(
+            FakeRequest(
+                hass, admin, body={"channel_id": CHANNEL, "content": "hi"}
+            )
+        )
+        assert response.status == 200
+        assert server.last_send_body["content"] == "hi"
+
+        # Opting in signs even the single-user setup.
+        hass.data[DOMAIN]["owner_signature"] = True
+        response = await DirectSendView().post(
+            FakeRequest(
+                hass, admin, body={"channel_id": CHANNEL, "content": "hi"}
+            )
+        )
+        assert response.status == 200
+        assert server.last_send_body["content"] == "hi\n\n— Owner Name"
+
+
+@pytest.mark.asyncio
+async def test_ha_user_mapped_to_member_signs_as_member():
+    server = StubDiscord()
+    async with TestClient(TestServer(server.app)) as http_client:
+        member = poster(ha_user_id="ha-family-a")
+        hass = direct_hass(await direct_client(http_client), [member])
+
+        # Admin HA user mapped to the member: signed as the member,
+        # owner operations still allowed, allowlist not applied.
+        admin = FakeUser(is_admin=True, user_id="ha-family-a", name="Whoever")
+        response = await DirectSendView().post(
+            FakeRequest(
+                hass, admin, body={"channel_id": CHANNEL, "content": "hi"}
+            )
+        )
+        assert response.status == 200
+        assert server.last_send_body["content"] == "hi\n\n— family-a"
+        response = await DirectMessageEditView().post(
+            FakeRequest(
+                hass, admin,
+                body={"channel_id": CHANNEL, "message_id": "100",
+                      "content": "fixed"},
+            )
+        )
+        assert response.status == 200
+        assert server.last_patch_body["content"] == "fixed\n\n— family-a"
+
+        # Non-admin mapped user (require_admin off) gets member role
+        # and the member allowlist.
+        hass.data[DOMAIN]["require_admin"] = False
+        plain = FakeUser(is_admin=False, user_id="ha-family-a")
+        response = await DirectSendView().post(
+            FakeRequest(
+                hass, plain, body={"channel_id": CHANNEL, "content": "hi"}
+            )
+        )
+        assert response.status == 403  # CHANNEL not in post allowlist
+        response = await DirectMessageDeleteView().post(
+            FakeRequest(
+                hass, plain,
+                body={"channel_id": CHANNEL, "message_id": "100"},
+            )
+        )
+        assert response.status == 403  # owner-only operation
+
+
+@pytest.mark.asyncio
+async def test_poll_and_edit_and_empty_content_are_signed():
+    server = StubDiscord()
+    async with TestClient(TestServer(server.app)) as http_client:
+        hass = direct_hass(await direct_client(http_client), [poster()])
+
+        # Poll without content: signature becomes the message text.
+        response = await DirectPollView().post(
+            member_request(
+                hass, POSTER_TOKEN,
+                body={"channel_id": FORUM, "question": "q?",
+                      "answers": ["a", "b"]},
+            )
+        )
+        assert response.status == 200
+        assert server.last_send_body["content"] == "— family-a"
+
+        # Forum post without content likewise.
+        response = await DirectForumPostsView().post(
+            member_request(
+                hass, POSTER_TOKEN,
+                body={"channel_id": FORUM, "title": "t"},
+            )
+        )
+        assert response.status == 200
+        assert server.last_forum_body["message"]["content"] == "— family-a"
+
+        # Owner edit keeps/appends the owner signature exactly once.
+        admin = FakeUser(is_admin=True, user_id="ha-owner", name="Owner Name")
+        for content in ("fixed", "fixed\n\n— Owner Name"):
+            response = await DirectMessageEditView().post(
+                FakeRequest(
+                    hass, admin,
+                    body={"channel_id": CHANNEL, "message_id": "100",
+                          "content": content},
+                )
+            )
+            assert response.status == 200
+            assert server.last_patch_body["content"] == (
+                "fixed\n\n— Owner Name"
+            )
+
+
+@pytest.mark.asyncio
+async def test_bridge_send_signs_and_forwards_member_token():
+    bridge = StubBridge()
+    async with TestClient(TestServer(bridge.app)) as http_client:
+        base_url = str(http_client.make_url("/")).rstrip("/")
+        client = DiscordBridgeClient(
+            http_client.session, base_url, QUEUE_TOKEN, author_id="111"
+        )
+        hass = FakeHass(client)
+        hass.data[DOMAIN]["members"] = [poster()]
+
+        response = await SendView().post(
+            member_request(
+                hass, POSTER_TOKEN,
+                body={"channel_id": FORUM, "content": "hi",
+                      "dedupe_id": "d-member"},
+            )
+        )
+        assert response.status == 200
+        assert bridge.last_send_body["content"] == "hi\n\n— family-a"
+        assert bridge.last_send_headers["X-Discord-Bridge-Token"] == (
+            POSTER_TOKEN
+        )
+
+        # Owner bridge send is signed too, with no member token.
+        admin = FakeUser(is_admin=True, user_id="ha-owner", name="Owner Name")
+        response = await SendView().post(
+            FakeRequest(
+                hass, admin,
+                body={"channel_id": CHANNEL, "content": "hi",
+                      "dedupe_id": "d-owner"},
+            )
+        )
+        assert response.status == 200
+        assert bridge.last_send_body["content"] == "hi\n\n— Owner Name"
+        assert "X-Discord-Bridge-Token" not in bridge.last_send_headers

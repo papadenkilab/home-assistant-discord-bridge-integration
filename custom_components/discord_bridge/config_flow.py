@@ -13,11 +13,14 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .bridge_client import BridgeError, DiscordBridgeClient
 from .const import (
     CONF_AUTHOR_ID,
+    CONF_BRIDGE_INTERNAL_TOKEN,
     CONF_BRIDGE_URL,
     CONF_CHANNEL_IDS,
     CONF_DISCORD_TOKEN,
     CONF_GUILD_ID,
     CONF_MEMBERS,
+    CONF_OWNER_SIGNATURE,
+    CONF_OWNER_SIGNATURE_NAME,
     CONF_QUEUE_TOKEN,
     CONF_REQUIRE_ADMIN,
     DEFAULT_BRIDGE_URL,
@@ -49,6 +52,10 @@ def _schema(user_input: dict[str, Any] | None = None) -> vol.Schema:
             ): str,
             vol.Optional(
                 CONF_QUEUE_TOKEN, default=values.get(CONF_QUEUE_TOKEN, "")
+            ): str,
+            vol.Optional(
+                CONF_BRIDGE_INTERNAL_TOKEN,
+                default=values.get(CONF_BRIDGE_INTERNAL_TOKEN, ""),
             ): str,
             vol.Optional(
                 CONF_DISCORD_TOKEN, default=values.get(CONF_DISCORD_TOKEN, "")
@@ -98,6 +105,10 @@ class DiscordBridgeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     session=session,
                     base_url=user_input.get(CONF_BRIDGE_URL) or DEFAULT_BRIDGE_URL,
                     queue_token=queue_token,
+                    internal_token=(
+                        user_input.get(CONF_BRIDGE_INTERNAL_TOKEN) or ""
+                    ).strip()
+                    or None,
                 )
                 try:
                     await bridge.pending_raw()
@@ -129,6 +140,9 @@ class DiscordBridgeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         user_input.get(CONF_BRIDGE_URL) or DEFAULT_BRIDGE_URL
                     ).rstrip("/"),
                     CONF_QUEUE_TOKEN: queue_token,
+                    CONF_BRIDGE_INTERNAL_TOKEN: (
+                        user_input.get(CONF_BRIDGE_INTERNAL_TOKEN) or ""
+                    ).strip(),
                     CONF_DISCORD_TOKEN: discord_token,
                     CONF_GUILD_ID: (user_input.get(CONF_GUILD_ID) or "").strip(),
                     CONF_CHANNEL_IDS: (user_input.get(CONF_CHANNEL_IDS) or "").strip(),
@@ -187,7 +201,51 @@ class DiscordBridgeOptionsFlow(config_entries.OptionsFlow):
                 "list_members",
                 "remove_member",
                 "reissue_token",
+                "owner_signature",
             ],
+        )
+
+    async def async_step_owner_signature(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        """Owner (HA-authenticated) signature and add-on internal token.
+
+        With members configured, HA-authenticated posts are signed
+        even when this is off (label: the name below, else the HA
+        user name); turning it on also signs the single-user setup.
+        The internal token identifies this integration to the add-on
+        so its queue-token sends can be refused there.
+        """
+        options = dict(self._entry.options or {})
+        if user_input is not None:
+            options[CONF_OWNER_SIGNATURE] = bool(
+                user_input.get(CONF_OWNER_SIGNATURE, False)
+            )
+            options[CONF_OWNER_SIGNATURE_NAME] = (
+                user_input.get(CONF_OWNER_SIGNATURE_NAME) or ""
+            ).strip()
+            options[CONF_BRIDGE_INTERNAL_TOKEN] = (
+                user_input.get(CONF_BRIDGE_INTERNAL_TOKEN) or ""
+            ).strip()
+            return self.async_create_entry(title="", data=options)
+        schema = vol.Schema(
+            {
+                vol.Optional(
+                    CONF_OWNER_SIGNATURE,
+                    default=bool(options.get(CONF_OWNER_SIGNATURE, False)),
+                ): bool,
+                vol.Optional(
+                    CONF_OWNER_SIGNATURE_NAME,
+                    default=options.get(CONF_OWNER_SIGNATURE_NAME, ""),
+                ): str,
+                vol.Optional(
+                    CONF_BRIDGE_INTERNAL_TOKEN,
+                    default=options.get(CONF_BRIDGE_INTERNAL_TOKEN, ""),
+                ): str,
+            }
+        )
+        return self.async_show_form(
+            step_id="owner_signature", data_schema=schema
         )
 
     async def async_step_add_member(
@@ -222,6 +280,9 @@ class DiscordBridgeOptionsFlow(config_entries.OptionsFlow):
                         "signature_name": (
                             user_input.get("signature_name") or ""
                         ).strip(),
+                        "ha_user_id": (
+                            user_input.get("ha_user_id") or ""
+                        ).strip(),
                     }
                 )
                 self._pending_options = self._options_with(members)
@@ -237,6 +298,7 @@ class DiscordBridgeOptionsFlow(config_entries.OptionsFlow):
                 vol.Optional("post_channel_ids", default=""): str,
                 vol.Optional("signature", default=True): bool,
                 vol.Optional("signature_name", default=""): str,
+                vol.Optional("ha_user_id", default=""): str,
             }
         )
         return self.async_show_form(
@@ -280,6 +342,7 @@ class DiscordBridgeOptionsFlow(config_entries.OptionsFlow):
                     post_channel_ids=user_input.get("post_channel_ids"),
                     signature=user_input.get("signature", True),
                     signature_name=user_input.get("signature_name"),
+                    ha_user_id=user_input.get("ha_user_id"),
                 )
                 if updated is None:
                     return self.async_abort(reason="no_members")
@@ -323,6 +386,12 @@ class DiscordBridgeOptionsFlow(config_entries.OptionsFlow):
                         "signature_name", member.get("signature_name", "")
                     ),
                 ): str,
+                vol.Optional(
+                    "ha_user_id",
+                    default=values.get(
+                        "ha_user_id", member.get("ha_user_id", "")
+                    ),
+                ): str,
             }
         )
         return self.async_show_form(
@@ -361,9 +430,12 @@ class DiscordBridgeOptionsFlow(config_entries.OptionsFlow):
                 signature = f"signature on ({label})"
             else:
                 signature = "signature off"
+            mapped = (
+                f", HA user {m['ha_user_id']}" if m.get("ha_user_id") else ""
+            )
             lines.append(
                 f"- {m['name']} ({m['role']}, Discord ID "
-                f"{m['discord_author_id']}, {signature})"
+                f"{m['discord_author_id']}, {signature}{mapped})"
             )
         return self.async_show_form(
             step_id="list_members",

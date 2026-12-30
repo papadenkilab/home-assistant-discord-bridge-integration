@@ -20,7 +20,8 @@
           "discord_bot_token": "Discord bot token (direct mode; the same token the add-on uses)",
           "guild_id": "Direct mode: Discord server (guild) ID",
           "queue_token": "Queue token (bridge mode; the add-on's queue_token)",
-          "require_admin": "Require an admin Home Assistant user for the API"
+          "require_admin": "Require an admin Home Assistant user for the API",
+          "bridge_internal_token": "Add-on internal token (optional; identifies this integration to the add-on)"
         },
         "description": "Bridge mode talks to the Discord Bridge add-on on this host. Direct mode talks to the Discord API with the bot token. Either or both can be enabled; tokens never leave this Home Assistant.",
         "title": "Discord Bridge"
@@ -37,7 +38,8 @@
           "edit_member": "Edit a member",
           "list_members": "List members",
           "remove_member": "Remove a member",
-          "reissue_token": "Reissue a member token"
+          "reissue_token": "Reissue a member token",
+          "owner_signature": "Owner signature / add-on internal token"
         }
       },
       "add_member": {
@@ -50,7 +52,8 @@
           "watch_channel_ids": "Watch channel IDs for receiving (comma separated, empty = global setting)",
           "post_channel_ids": "Channel/forum IDs they may post to (comma separated, empty = unrestricted)",
           "signature": "Append a signature to their posts",
-          "signature_name": "Signature label (empty = member name)"
+          "signature_name": "Signature label (empty = member name)",
+          "ha_user_id": "Home Assistant user ID mapped to this member (optional; HA-authenticated posts then carry this member's signature)"
         }
       },
       "edit_member": {
@@ -69,7 +72,8 @@
           "watch_channel_ids": "Watch channel IDs for receiving (comma separated, empty = global setting)",
           "post_channel_ids": "Channel/forum IDs they may post to (comma separated, empty = unrestricted)",
           "signature": "Append a signature to their posts",
-          "signature_name": "Signature label (empty = member name)"
+          "signature_name": "Signature label (empty = member name)",
+          "ha_user_id": "Home Assistant user ID mapped to this member (optional; HA-authenticated posts then carry this member's signature)"
         }
       },
       "show_token": {
@@ -92,6 +96,15 @@
         "description": "The old token stops working when the new one is saved.",
         "data": {
           "name": "Member"
+        }
+      },
+      "owner_signature": {
+        "title": "Owner signature",
+        "description": "Posts made with Home Assistant authentication (no member token) are signed with this label, or the HA user name when empty. With members configured they are signed even when this is off, so the owner path cannot post unsigned. The internal token identifies this integration to the add-on; set the same value in the add-on options to refuse queue-token sends there.",
+        "data": {
+          "owner_signature": "Sign owner (HA-authenticated) posts",
+          "owner_signature_name": "Owner signature label (empty = HA user name)",
+          "bridge_internal_token": "Add-on internal token (optional; same value as the add-on's internal_token)"
         }
       }
     },

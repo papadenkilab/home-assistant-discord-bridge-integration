@@ -126,8 +126,10 @@ from custom_components.discord_bridge.bridge_client import (  # noqa: E402
 
 
 class FakeUser:
-    def __init__(self, is_admin):
+    def __init__(self, is_admin, user_id=None, name=None):
         self.is_admin = is_admin
+        self.id = user_id
+        self.name = name
 
 
 class FakeRequest:

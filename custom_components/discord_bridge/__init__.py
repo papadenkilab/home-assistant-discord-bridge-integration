@@ -89,7 +89,14 @@ default an admin user is required, see the require_admin option).
 Family members instead present an integration-issued token in the
 X-Discord-Bridge-Token header; each member has a role (poster/reader),
 optional channel allowlists, and receives only their own messages.
-With no members configured the behaviour is exactly the legacy one.
+A member may also be mapped to a Home Assistant user id: that HA
+user then acts as the member (keeping owner rights when admin), so
+HA-authenticated posts carry the member signature instead of going
+out unsigned. Unmapped HA users are signed with the owner signature
+label (options) or their HA user name whenever members are
+configured or the owner signature is enabled. With no members
+configured and no owner signature the behaviour is exactly the
+legacy one.
 
 NOTE: the views set requires_auth=False and authenticate manually, on
 the assumption that a request which passed Home Assistant
@@ -114,11 +121,14 @@ from homeassistant.helpers.storage import Store
 from .bridge_client import BridgeError, DiscordBridgeClient
 from .const import (
     CONF_AUTHOR_ID,
+    CONF_BRIDGE_INTERNAL_TOKEN,
     CONF_BRIDGE_URL,
     CONF_CHANNEL_IDS,
     CONF_DISCORD_TOKEN,
     CONF_GUILD_ID,
     CONF_MEMBERS,
+    CONF_OWNER_SIGNATURE,
+    CONF_OWNER_SIGNATURE_NAME,
     CONF_QUEUE_TOKEN,
     CONF_REQUIRE_ADMIN,
     DEFAULT_REQUIRE_ADMIN,
@@ -129,10 +139,12 @@ from .const import (
 )
 from .members import (
     OWNER_KEY,
-    apply_signature,
+    apply_signature_label,
+    find_member_by_ha_user,
     find_member_by_token,
     migrate_cursors,
     normalize_members,
+    signature_label,
 )
 from .discord_client import DiscordClient, DiscordError
 
@@ -159,15 +171,22 @@ class Principal:
     role: str  # "owner" | "poster" | "reader"
     author_id: str | None  # Discord user id whose messages they receive
     member: dict[str, Any] | None = None
+    # Footer label appended to posts; "" means no signature. Members
+    # get theirs from their settings, HA-authenticated callers from
+    # the owner signature settings / their HA user name.
+    signature: str = ""
+    # Plain member token as presented, forwarded to the add-on on
+    # bridge-mode sends so it can attribute the post. Never stored.
+    member_token: str | None = None
 
     @property
     def is_owner(self) -> bool:
-        return self.member is None
+        return self.role == "owner"
 
     @property
     def key(self) -> str:
         """Cursor/storage key for this principal."""
-        return OWNER_KEY if self.is_owner else self.name
+        return self.name if self.member is not None else OWNER_KEY
 
 
 # Permission levels, weakest first. "read" also covers receiving one's
@@ -228,22 +247,48 @@ class _BaseView(HomeAssistantView):
                 role=member["role"],
                 author_id=member["discord_author_id"],
                 member=member,
+                signature=signature_label(member),
+                member_token=token,
             )
         user = request.get("hass_user")
         if user is None:
             return self.json(
                 {"error": "authentication required"}, status_code=401
             )
-        if data.get("require_admin", DEFAULT_REQUIRE_ADMIN) and not getattr(
-            user, "is_admin", False
-        ):
+        is_admin = bool(getattr(user, "is_admin", False))
+        if data.get("require_admin", DEFAULT_REQUIRE_ADMIN) and not is_admin:
             return self.json(
                 {"error": "admin user required"}, status_code=403
+            )
+        members = data.get("members") or []
+        mapped = find_member_by_ha_user(members, getattr(user, "id", None))
+        if mapped is not None:
+            # This HA user is a configured member: act as them (so
+            # posts are signed as the member), keeping owner rights
+            # when the HA user is an admin.
+            return Principal(
+                name=mapped["name"],
+                role="owner" if is_admin else mapped["role"],
+                author_id=mapped["discord_author_id"],
+                member=mapped,
+                signature=signature_label(mapped),
+            )
+        # Unmapped HA user. Sign whenever members exist or the owner
+        # signature is enabled, so this path cannot post unsigned
+        # while member posts are signed. The legacy single-user
+        # setup (no members, signature off) stays unsigned.
+        label = ""
+        if members or data.get("owner_signature"):
+            label = (
+                str(data.get("owner_signature_name") or "").strip()
+                or str(getattr(user, "name", "") or "").strip()
+                or OWNER_KEY
             )
         return Principal(
             name=OWNER_KEY,
             role="owner",
             author_id=data.get("author_id"),
+            signature=label,
         )
 
     @staticmethod
@@ -259,7 +304,7 @@ class _BaseView(HomeAssistantView):
 
     @staticmethod
     def _signed(principal: Principal, content: Any) -> Any:
-        return apply_signature(principal.member, content)
+        return apply_signature_label(principal.signature, content)
 
     async def _check_channel(
         self,
@@ -279,7 +324,7 @@ class _BaseView(HomeAssistantView):
         (forum post creation is judged by the forum id itself).
         """
         member = principal.member
-        if member is None or not channel_id:
+        if member is None or principal.is_owner or not channel_id:
             return None
         if kind == "post":
             allowed = member["post_channel_ids"]
@@ -455,6 +500,7 @@ class SendView(_BaseView):
                 content=self._signed(principal, body.get("content", "")),
                 dedupe_id=body.get("dedupe_id", ""),
                 in_reply_to=body.get("in_reply_to"),
+                member_token=principal.member_token,
             )
         except BridgeError as err:
             return self._error_response(err)
@@ -511,7 +557,7 @@ class DirectChannelsView(_BaseView):
             channels = await client.channels(str(guild_id))
         except DiscordError as err:
             return self._error_response(err)
-        if principal.member is not None:
+        if principal.member is not None and not principal.is_owner:
             allowed = set(
                 principal.member["post_channel_ids"]
                 + principal.member["watch_channel_ids"]
@@ -877,7 +923,7 @@ class DirectSearchView(_BaseView):
         client = self._discord(request)
         if isinstance(client, web.Response):
             return client
-        if principal.member is not None:
+        if principal.member is not None and not principal.is_owner:
             if not request.query.get("channel_id"):
                 return self.json(
                     {"error": "channel_id is required for members"},
@@ -943,7 +989,9 @@ class DirectMessageEditView(_BaseView):
             result = await client.edit_message(
                 str(body["channel_id"]),
                 str(body["message_id"]),
-                str(body["content"]),
+                # Editing must not strip the signature: re-apply the
+                # editor's footer (a no-op when already present).
+                self._signed(principal, str(body["content"])),
             )
         except DiscordError as err:
             return self._error_response(err)
@@ -1266,7 +1314,7 @@ class DirectPollView(_BaseView):
                 answers=body["answers"],
                 duration_hours=body.get("duration_hours", 24),
                 allow_multiselect=bool(body.get("allow_multiselect")),
-                content=body.get("content"),
+                content=self._signed(principal, body.get("content")),
             )
         except DiscordError as err:
             return self._error_response(err)
@@ -1558,6 +1606,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             base_url=data[CONF_BRIDGE_URL],
             queue_token=data[CONF_QUEUE_TOKEN],
             author_id=data.get(CONF_AUTHOR_ID) or None,
+            internal_token=(
+                (entry.options or {}).get(CONF_BRIDGE_INTERNAL_TOKEN)
+                or data.get(CONF_BRIDGE_INTERNAL_TOKEN)
+                or None
+            ),
         )
     else:
         domain_data.pop("bridge_client", None)
@@ -1582,6 +1635,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     domain_data["members"] = normalize_members(
         (entry.options or {}).get(CONF_MEMBERS)
     )
+    domain_data["owner_signature"] = bool(
+        (entry.options or {}).get(CONF_OWNER_SIGNATURE, False)
+    )
+    domain_data["owner_signature_name"] = str(
+        (entry.options or {}).get(CONF_OWNER_SIGNATURE_NAME) or ""
+    ).strip()
 
     store: Store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
     domain_data["store"] = store
@@ -1629,6 +1688,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "channel_ids",
         "author_id",
         "members",
+        "owner_signature",
+        "owner_signature_name",
     ):
         domain_data.pop(key, None)
     return True

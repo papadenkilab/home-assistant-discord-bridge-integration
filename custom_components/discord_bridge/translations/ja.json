@@ -20,7 +20,8 @@
           "discord_bot_token": "Discord の Bot トークン（直接モード。アドオンが使っているのと同じもの）",
           "guild_id": "直接モード：Discord サーバー（ギルド）の ID",
           "queue_token": "キュートークン（ブリッジモード。アドオンの queue_token）",
-          "require_admin": "API の利用に Home Assistant の管理者ユーザーを必須にする"
+          "require_admin": "API の利用に Home Assistant の管理者ユーザーを必須にする",
+          "bridge_internal_token": "アドオン内部トークン（任意。この統合をアドオンに識別させる）"
         },
         "description": "ブリッジモードはこのホストの Discord Bridge アドオン経由、直接モードは Bot トークンで Discord API と直接通信します。どちらか一方、または両方を使えます。トークンはこの Home Assistant の外に出ません。",
         "title": "Discord Bridge"
@@ -37,7 +38,8 @@
           "edit_member": "メンバーを編集",
           "list_members": "メンバー一覧",
           "remove_member": "メンバーを削除",
-          "reissue_token": "メンバートークンを再発行"
+          "reissue_token": "メンバートークンを再発行",
+          "owner_signature": "オーナー署名／アドオン内部トークン"
         }
       },
       "add_member": {
@@ -50,7 +52,8 @@
           "watch_channel_ids": "受信の監視チャンネルID（カンマ区切り、空なら全体設定）",
           "post_channel_ids": "投稿を許可するチャンネル／フォーラムID（カンマ区切り、空なら制限なし）",
           "signature": "投稿末尾に署名を付ける",
-          "signature_name": "署名表記（空ならメンバー名）"
+          "signature_name": "署名表記（空ならメンバー名）",
+          "ha_user_id": "このメンバーに対応付ける Home Assistant ユーザーID（任意。HA認証での投稿にもこのメンバーの署名が付きます）"
         }
       },
       "edit_member": {
@@ -69,7 +72,8 @@
           "watch_channel_ids": "受信の監視チャンネルID（カンマ区切り、空なら全体設定）",
           "post_channel_ids": "投稿を許可するチャンネル／フォーラムID（カンマ区切り、空なら制限なし）",
           "signature": "投稿末尾に署名を付ける",
-          "signature_name": "署名表記（空ならメンバー名）"
+          "signature_name": "署名表記（空ならメンバー名）",
+          "ha_user_id": "このメンバーに対応付ける Home Assistant ユーザーID（任意。HA認証での投稿にもこのメンバーの署名が付きます）"
         }
       },
       "show_token": {
@@ -92,6 +96,15 @@
         "description": "新しいトークンを保存すると、古いトークンは使えなくなります。",
         "data": {
           "name": "メンバー"
+        }
+      },
+      "owner_signature": {
+        "title": "オーナー署名",
+        "description": "Home Assistant 認証での投稿（メンバートークンなし）にはこの表記、空なら HA ユーザー名の署名が付きます。メンバーが設定されている場合はオフでも署名が付くため、オーナー経路で署名なし投稿はできません。内部トークンはこの統合をアドオンに識別させるもので、アドオン側にも同じ値を設定すると、アドオン直接のキュートークン送信を拒否できます。",
+        "data": {
+          "owner_signature": "オーナー（HA認証）投稿に署名を付ける",
+          "owner_signature_name": "オーナー署名表記（空なら HA ユーザー名）",
+          "bridge_internal_token": "アドオン内部トークン（任意。アドオンの internal_token と同じ値）"
         }
       }
     },
