@@ -219,6 +219,9 @@ class DiscordBridgeOptionsFlow(config_entries.OptionsFlow):
                             user_input.get("post_channel_ids")
                         ),
                         "signature": bool(user_input.get("signature", True)),
+                        "signature_name": (
+                            user_input.get("signature_name") or ""
+                        ).strip(),
                     }
                 )
                 self._pending_options = self._options_with(members)
@@ -233,6 +236,7 @@ class DiscordBridgeOptionsFlow(config_entries.OptionsFlow):
                 vol.Optional("watch_channel_ids", default=""): str,
                 vol.Optional("post_channel_ids", default=""): str,
                 vol.Optional("signature", default=True): bool,
+                vol.Optional("signature_name", default=""): str,
             }
         )
         return self.async_show_form(
@@ -275,6 +279,7 @@ class DiscordBridgeOptionsFlow(config_entries.OptionsFlow):
                     watch_channel_ids=user_input.get("watch_channel_ids"),
                     post_channel_ids=user_input.get("post_channel_ids"),
                     signature=user_input.get("signature", True),
+                    signature_name=user_input.get("signature_name"),
                 )
                 if updated is None:
                     return self.async_abort(reason="no_members")
@@ -312,6 +317,12 @@ class DiscordBridgeOptionsFlow(config_entries.OptionsFlow):
                     "signature",
                     default=values.get("signature", member["signature"]),
                 ): bool,
+                vol.Optional(
+                    "signature_name",
+                    default=values.get(
+                        "signature_name", member.get("signature_name", "")
+                    ),
+                ): str,
             }
         )
         return self.async_show_form(
@@ -343,12 +354,17 @@ class DiscordBridgeOptionsFlow(config_entries.OptionsFlow):
     ) -> config_entries.ConfigFlowResult:
         if user_input is not None:
             return await self.async_step_init()
-        lines = [
-            f"- {m['name']} ({m['role']}, Discord ID "
-            f"{m['discord_author_id']}, signature "
-            f"{'on' if m['signature'] else 'off'})"
-            for m in self._members()
-        ]
+        lines = []
+        for m in self._members():
+            if m["signature"]:
+                label = m.get("signature_name") or m["name"]
+                signature = f"signature on ({label})"
+            else:
+                signature = "signature off"
+            lines.append(
+                f"- {m['name']} ({m['role']}, Discord ID "
+                f"{m['discord_author_id']}, {signature})"
+            )
         return self.async_show_form(
             step_id="list_members",
             data_schema=vol.Schema({}),

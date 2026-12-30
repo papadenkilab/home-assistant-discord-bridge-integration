@@ -49,7 +49,8 @@
           "role": "Role: poster can post, reader is read-only",
           "watch_channel_ids": "Watch channel IDs for receiving (comma separated, empty = global setting)",
           "post_channel_ids": "Channel/forum IDs they may post to (comma separated, empty = unrestricted)",
-          "signature": "Append a signature to their posts"
+          "signature": "Append a signature to their posts",
+          "signature_name": "Signature label (empty = member name)"
         }
       },
       "edit_member": {
@@ -61,13 +62,14 @@
       },
       "edit_member_form": {
         "title": "Edit a member",
-        "description": "Change the settings for {name}. The name and token do not change. Empty channel lists mean no restriction.",
+        "description": "Change the settings for {name}. An empty signature label means the member name is used. The token does not change. Empty channel lists mean no restriction.",
         "data": {
           "discord_author_id": "Member's Discord user ID (they receive only their own messages)",
           "role": "Role: poster can post, reader is read-only",
           "watch_channel_ids": "Watch channel IDs for receiving (comma separated, empty = global setting)",
           "post_channel_ids": "Channel/forum IDs they may post to (comma separated, empty = unrestricted)",
-          "signature": "Append a signature to their posts"
+          "signature": "Append a signature to their posts",
+          "signature_name": "Signature label (empty = member name)"
         }
       },
       "show_token": {

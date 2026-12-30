@@ -10,6 +10,7 @@ Members are stored in the config entry's options as a list of dicts::
         "watch_channel_ids": ["555"],
         "post_channel_ids": ["557"],
         "signature": True,
+        "signature_name": "",  # signature label; empty = member name
     }
 
 Only the SHA-256 hash of a member token is ever stored. The plain token
@@ -83,6 +84,7 @@ def normalize_member(raw: Any) -> dict[str, Any] | None:
         "watch_channel_ids": parse_id_list(raw.get("watch_channel_ids")),
         "post_channel_ids": parse_id_list(raw.get("post_channel_ids")),
         "signature": bool(raw.get("signature", True)),
+        "signature_name": str(raw.get("signature_name") or "").strip(),
     }
 
 
@@ -110,12 +112,15 @@ def update_member(
     watch_channel_ids: Any,
     post_channel_ids: Any,
     signature: Any,
+    signature_name: Any = "",
 ) -> list[dict[str, Any]] | None:
     """Return a new member list with one member's settings replaced.
 
     The member's name and token hash are preserved, so editing never
-    invalidates the issued token. Returns None when no member has
-    that name. The input list and its dicts are not mutated.
+    invalidates the issued token. ``signature_name`` is the label
+    shown in the signature footer; empty means the member name.
+    Returns None when no member has that name. The input list and
+    its dicts are not mutated.
     """
     updated = []
     found = False
@@ -137,6 +142,7 @@ def update_member(
                 "watch_channel_ids": parse_id_list(watch_channel_ids),
                 "post_channel_ids": parse_id_list(post_channel_ids),
                 "signature": bool(signature),
+                "signature_name": str(signature_name or "").strip(),
             }
         )
     return updated if found else None
@@ -194,4 +200,5 @@ def apply_signature(member: dict[str, Any] | None, content: Any) -> Any:
         return content
     if not isinstance(content, str) or not content.strip():
         return content
-    return f"{content}\n\n— {member['name']}"
+    label = str(member.get("signature_name") or "").strip()
+    return f"{content}\n\n— {label or member['name']}"

@@ -130,6 +130,7 @@ def test_normalize_members_defaults_and_fail_safe():
     assert result[0]["role"] == "reader"  # unknown role -> least privilege
     assert result[0]["watch_channel_ids"] == ["1", "2"]
     assert result[0]["signature"] is True
+    assert result[0]["signature_name"] == ""
     assert members_mod.normalize_members(None) == []
 
 
@@ -152,6 +153,13 @@ def test_signature_appending():
     assert members_mod.apply_signature(member, "") == ""
     assert members_mod.apply_signature(member, None) is None
     assert members_mod.apply_signature(poster(signature=False), "hi") == "hi"
+    labelled = poster(signature_name="family-a's assistant")
+    assert members_mod.apply_signature(labelled, "hi") == (
+        "hi\n\n— family-a's assistant"
+    )
+    assert members_mod.apply_signature(
+        poster(signature_name="  "), "hi"
+    ) == "hi\n\n— family-a"
     assert members_mod.apply_signature(None, "hi") == "hi"
 
 
@@ -165,6 +173,7 @@ def test_update_member_preserves_name_and_token():
         watch_channel_ids="1, 2",
         post_channel_ids="",
         signature=False,
+        signature_name=" family-a's assistant ",
     )
     assert updated[0] == {
         "name": "family-a",
@@ -174,6 +183,7 @@ def test_update_member_preserves_name_and_token():
         "watch_channel_ids": ["1", "2"],
         "post_channel_ids": [],
         "signature": False,
+        "signature_name": "family-a's assistant",
     }
     # The other member and the input list are untouched.
     assert updated[1] == members[1]
@@ -225,15 +235,17 @@ async def test_options_flow_edit_member_keeps_token():
             "watch_channel_ids": CHANNEL,
             "post_channel_ids": "",
             "signature": False,
+            "signature_name": "family-a's assistant",
         }
     )
     assert result["type"] == "create_entry"
     edited, other = result["data"]["members"]
     assert edited["role"] == "reader"
     assert edited["signature"] is False
+    assert edited["signature_name"] == "family-a's assistant"
     assert edited["post_channel_ids"] == []
     assert edited["token_hash"] == poster()["token_hash"]
-    assert other == reader()
+    assert other == {**reader(), "signature_name": ""}
 
 
 # ---------------------------------------------------------------- auth

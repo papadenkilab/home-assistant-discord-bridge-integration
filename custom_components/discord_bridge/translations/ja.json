@@ -49,7 +49,8 @@
           "role": "ロール：poster は投稿可、reader は閲覧のみ",
           "watch_channel_ids": "受信の監視チャンネルID（カンマ区切り、空なら全体設定）",
           "post_channel_ids": "投稿を許可するチャンネル／フォーラムID（カンマ区切り、空なら制限なし）",
-          "signature": "投稿末尾に署名を付ける"
+          "signature": "投稿末尾に署名を付ける",
+          "signature_name": "署名表記（空ならメンバー名）"
         }
       },
       "edit_member": {
@@ -61,13 +62,14 @@
       },
       "edit_member_form": {
         "title": "メンバーを編集",
-        "description": "{name} の設定を変更します。名前とトークンは変わりません。チャンネル欄が空なら制限なしです。",
+        "description": "{name} の設定を変更します。署名表記が空ならメンバー名が使われます。トークンは変わりません。チャンネル欄が空なら制限なしです。",
         "data": {
           "discord_author_id": "メンバーの Discord ユーザーID（受信は本人の発言のみ）",
           "role": "ロール：poster は投稿可、reader は閲覧のみ",
           "watch_channel_ids": "受信の監視チャンネルID（カンマ区切り、空なら全体設定）",
           "post_channel_ids": "投稿を許可するチャンネル／フォーラムID（カンマ区切り、空なら制限なし）",
-          "signature": "投稿末尾に署名を付ける"
+          "signature": "投稿末尾に署名を付ける",
+          "signature_name": "署名表記（空ならメンバー名）"
         }
       },
       "show_token": {
