@@ -101,6 +101,47 @@ def normalize_members(raw: Any) -> list[dict[str, Any]]:
     return members
 
 
+def update_member(
+    members: list[dict[str, Any]],
+    name: str,
+    *,
+    discord_author_id: Any,
+    role: Any,
+    watch_channel_ids: Any,
+    post_channel_ids: Any,
+    signature: Any,
+) -> list[dict[str, Any]] | None:
+    """Return a new member list with one member's settings replaced.
+
+    The member's name and token hash are preserved, so editing never
+    invalidates the issued token. Returns None when no member has
+    that name. The input list and its dicts are not mutated.
+    """
+    updated = []
+    found = False
+    for member in members:
+        if member["name"] != name:
+            updated.append(dict(member))
+            continue
+        found = True
+        author_id = str(discord_author_id or "").strip()
+        new_role = str(role or ROLE_POSTER).strip()
+        if new_role not in ROLES:
+            # Fail safe: an unknown role gets the least privilege.
+            new_role = ROLE_READER
+        updated.append(
+            {
+                **member,
+                "discord_author_id": author_id or None,
+                "role": new_role,
+                "watch_channel_ids": parse_id_list(watch_channel_ids),
+                "post_channel_ids": parse_id_list(post_channel_ids),
+                "signature": bool(signature),
+            }
+        )
+    return updated if found else None
+
+
 def find_member_by_token(
     members: list[dict[str, Any]], token: str
 ) -> dict[str, Any] | None:

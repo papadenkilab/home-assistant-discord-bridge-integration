@@ -155,6 +155,87 @@ def test_signature_appending():
     assert members_mod.apply_signature(None, "hi") == "hi"
 
 
+def test_update_member_preserves_name_and_token():
+    members = [poster(), reader()]
+    updated = members_mod.update_member(
+        members,
+        "family-a",
+        discord_author_id=" 999 ",
+        role="reader",
+        watch_channel_ids="1, 2",
+        post_channel_ids="",
+        signature=False,
+    )
+    assert updated[0] == {
+        "name": "family-a",
+        "discord_author_id": "999",
+        "role": "reader",
+        "token_hash": members[0]["token_hash"],
+        "watch_channel_ids": ["1", "2"],
+        "post_channel_ids": [],
+        "signature": False,
+    }
+    # The other member and the input list are untouched.
+    assert updated[1] == members[1]
+    assert members[0]["role"] == "poster"
+    assert members[0]["signature"] is True
+    # Unknown member / unknown role handling.
+    assert members_mod.update_member(
+        members, "nobody", discord_author_id="1", role="poster",
+        watch_channel_ids="", post_channel_ids="", signature=True,
+    ) is None
+    bogus = members_mod.update_member(
+        members, "family-a", discord_author_id="", role="bogus",
+        watch_channel_ids=None, post_channel_ids=None, signature=True,
+    )
+    assert bogus[0]["role"] == "reader"  # least privilege
+    assert bogus[0]["discord_author_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_options_flow_edit_member_keeps_token():
+    import types as _types
+
+    from custom_components.discord_bridge.config_flow import (
+        DiscordBridgeOptionsFlow,
+    )
+
+    flow = DiscordBridgeOptionsFlow()
+    flow.config_entry = _types.SimpleNamespace(
+        options={"members": [poster(), reader()]}
+    )
+    menu = await flow.async_step_init()
+    assert "edit_member" in menu["menu_options"]
+
+    form = await flow.async_step_edit_member({"name": "family-a"})
+    assert form["step_id"] == "edit_member_form"
+    assert form["description_placeholders"] == {"name": "family-a"}
+
+    # Empty author ID is rejected and the form is shown again.
+    bad = await flow.async_step_edit_member_form(
+        {"discord_author_id": "", "role": "poster", "signature": True}
+    )
+    assert bad["type"] == "form"
+    assert bad["errors"] == {"discord_author_id": "required"}
+
+    result = await flow.async_step_edit_member_form(
+        {
+            "discord_author_id": "222",
+            "role": "reader",
+            "watch_channel_ids": CHANNEL,
+            "post_channel_ids": "",
+            "signature": False,
+        }
+    )
+    assert result["type"] == "create_entry"
+    edited, other = result["data"]["members"]
+    assert edited["role"] == "reader"
+    assert edited["signature"] is False
+    assert edited["post_channel_ids"] == []
+    assert edited["token_hash"] == poster()["token_hash"]
+    assert other == reader()
+
+
 # ---------------------------------------------------------------- auth
 
 

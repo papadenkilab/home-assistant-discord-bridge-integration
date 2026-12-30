@@ -33,6 +33,7 @@ from .members import (
     new_token,
     normalize_members,
     parse_id_list,
+    update_member,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -156,6 +157,7 @@ class DiscordBridgeOptionsFlow(config_entries.OptionsFlow):
         self._pending_options: dict[str, Any] | None = None
         self._pending_token: str | None = None
         self._pending_name: str | None = None
+        self._edit_name: str | None = None
 
     @property
     def _entry(self):
@@ -181,6 +183,7 @@ class DiscordBridgeOptionsFlow(config_entries.OptionsFlow):
             step_id="init",
             menu_options=[
                 "add_member",
+                "edit_member",
                 "list_members",
                 "remove_member",
                 "reissue_token",
@@ -236,6 +239,88 @@ class DiscordBridgeOptionsFlow(config_entries.OptionsFlow):
             step_id="add_member", data_schema=schema, errors=errors
         )
 
+    async def async_step_edit_member(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        members = self._members()
+        if not members:
+            return self.async_abort(reason="no_members")
+        if user_input is not None:
+            self._edit_name = user_input.get("name")
+            return await self.async_step_edit_member_form()
+        schema = vol.Schema(
+            {vol.Required("name"): vol.In([m["name"] for m in members])}
+        )
+        return self.async_show_form(step_id="edit_member", data_schema=schema)
+
+    async def async_step_edit_member_form(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        member = next(
+            (m for m in self._members() if m["name"] == self._edit_name),
+            None,
+        )
+        if member is None:
+            return self.async_abort(reason="no_members")
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            if not (user_input.get("discord_author_id") or "").strip():
+                errors["discord_author_id"] = "required"
+            if not errors:
+                updated = update_member(
+                    self._members(),
+                    member["name"],
+                    discord_author_id=user_input.get("discord_author_id"),
+                    role=user_input.get("role"),
+                    watch_channel_ids=user_input.get("watch_channel_ids"),
+                    post_channel_ids=user_input.get("post_channel_ids"),
+                    signature=user_input.get("signature", True),
+                )
+                if updated is None:
+                    return self.async_abort(reason="no_members")
+                return self.async_create_entry(
+                    title="", data=self._options_with(updated)
+                )
+        # Prefill from the submitted values on error, else the member.
+        values = user_input or {}
+        schema = vol.Schema(
+            {
+                vol.Required(
+                    "discord_author_id",
+                    default=values.get(
+                        "discord_author_id", member["discord_author_id"] or ""
+                    ),
+                ): str,
+                vol.Required(
+                    "role", default=values.get("role", member["role"])
+                ): vol.In(ROLES),
+                vol.Optional(
+                    "watch_channel_ids",
+                    default=values.get(
+                        "watch_channel_ids",
+                        ",".join(member["watch_channel_ids"]),
+                    ),
+                ): str,
+                vol.Optional(
+                    "post_channel_ids",
+                    default=values.get(
+                        "post_channel_ids",
+                        ",".join(member["post_channel_ids"]),
+                    ),
+                ): str,
+                vol.Optional(
+                    "signature",
+                    default=values.get("signature", member["signature"]),
+                ): bool,
+            }
+        )
+        return self.async_show_form(
+            step_id="edit_member_form",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={"name": member["name"]},
+        )
+
     async def async_step_show_token(
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
@@ -260,7 +345,8 @@ class DiscordBridgeOptionsFlow(config_entries.OptionsFlow):
             return await self.async_step_init()
         lines = [
             f"- {m['name']} ({m['role']}, Discord ID "
-            f"{m['discord_author_id']})"
+            f"{m['discord_author_id']}, signature "
+            f"{'on' if m['signature'] else 'off'})"
             for m in self._members()
         ]
         return self.async_show_form(

@@ -34,6 +34,7 @@
         "description": "Manage family members whose assistants may use this integration with their own token.",
         "menu_options": {
           "add_member": "Add a member",
+          "edit_member": "Edit a member",
           "list_members": "List members",
           "remove_member": "Remove a member",
           "reissue_token": "Reissue a member token"
@@ -44,6 +45,24 @@
         "description": "The member gets their own token (shown once on the next screen). Empty channel lists mean no restriction.",
         "data": {
           "name": "Member name (used in signatures and logs)",
+          "discord_author_id": "Member's Discord user ID (they receive only their own messages)",
+          "role": "Role: poster can post, reader is read-only",
+          "watch_channel_ids": "Watch channel IDs for receiving (comma separated, empty = global setting)",
+          "post_channel_ids": "Channel/forum IDs they may post to (comma separated, empty = unrestricted)",
+          "signature": "Append a signature to their posts"
+        }
+      },
+      "edit_member": {
+        "title": "Edit a member",
+        "description": "Choose the member whose settings you want to change. Their token does not change.",
+        "data": {
+          "name": "Member"
+        }
+      },
+      "edit_member_form": {
+        "title": "Edit a member",
+        "description": "Change the settings for {name}. The name and token do not change. Empty channel lists mean no restriction.",
+        "data": {
           "discord_author_id": "Member's Discord user ID (they receive only their own messages)",
           "role": "Role: poster can post, reader is read-only",
           "watch_channel_ids": "Watch channel IDs for receiving (comma separated, empty = global setting)",
